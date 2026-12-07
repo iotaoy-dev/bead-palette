@@ -769,6 +769,14 @@ function bind() {
     lastClickKey = null;
     renderLibrary();
   });
+  // 色卡样式（下拉）：拼豆 / 纯色
+  const styleSel = $('#style-sel');
+  styleSel.value = state.tileStyle;
+  styleSel.addEventListener('change', e => {
+    state.tileStyle = e.target.value;
+    saveItem('beadpal.tileStyle', state.tileStyle);
+    $('#library').classList.toggle('flat-style', state.tileStyle === 'flat');
+  });
   // 只看已选（底部 dock）
   $('#only-sel').addEventListener('click', () => {
     state.onlySel = !state.onlySel;
@@ -1113,5 +1121,6 @@ applyImportMode('codes');
 renderKitSelect();
 syncKitStatus();
 $('#paste-brand').textContent = state.brand;
+$('#library').classList.toggle('flat-style', state.tileStyle === 'flat');
 renderLibrary();
 updateCount();

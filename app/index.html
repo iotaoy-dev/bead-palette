@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>拼豆色板工坊</title>
 <link rel="icon" type="image/svg+xml" href="favicon.svg">
-<link rel="stylesheet" href="style.css?v=42">
+<link rel="stylesheet" href="style.css?v=44">
 </head>
 <body>
 
@@ -23,6 +23,10 @@
       <option value="lib">色号排序</option>
       <option value="hue">色相排序</option>
       <option value="tray">色盘视图</option>
+    </select>
+    <select id="style-sel" title="色卡样式" aria-label="色卡样式">
+      <option value="bead">拼豆样式</option>
+      <option value="flat">纯色样式</option>
     </select>
     <div class="search-wrap" id="search-wrap">
       <button id="search-toggle" class="icon-btn" title="搜索色号 / #HEX" aria-label="搜索">
@@ -136,8 +140,8 @@
 
 <script src="data.js?v=24"></script>
 <script src="vendor/exceljs.min.js"></script>
-<script src="palette.js?v=5"></script>
+<script src="palette.js?v=6"></script>
 <script src="palette-export.js?v=3"></script>
-<script src="app.js?v=38"></script>
+<script src="app.js?v=39"></script>
 </body>
 </html>

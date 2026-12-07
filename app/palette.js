@@ -247,6 +247,7 @@ function readPaletteState(readItem) {
     customKits,
     activeKit: baseline.ref,
     workingTrays,
+    tileStyle: read('beadpal.tileStyle') === 'flat' ? 'flat' : 'bead',
   };
 }
 

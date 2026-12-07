@@ -24,6 +24,8 @@ test('旧存档保留有效 HEX，错误品牌和坏数据回退到默认值', (
     assert.equal(state.palette.size, 0);
   }
   assert.equal(run('readPaletteState(() => { throw new Error("unavailable"); })').palette.size, 0);
+  assert.equal(run('readPaletteState')(key => key === 'beadpal.tileStyle' ? 'flat' : null).tileStyle, 'flat');
+  assert.equal(run('readPaletteState')(key => key === 'beadpal.tileStyle' ? 'round' : null).tileStyle, 'bead');
 });
 
 test('色号按当前品牌解释，支持补零、纯数字与歧义', () => {

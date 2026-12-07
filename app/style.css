@@ -67,13 +67,14 @@ body {
 #brand-sel:hover, #brand-sel:focus { border-color: #3d414c; }
 
 /* 排序方式与套装：下拉，样式与品牌下拉同族但更轻（品牌才是顶栏最亮元素） */
-#kit-sel, #view-sel {
+#kit-sel, #view-sel, #style-sel {
   background: var(--bg-raise); border: 1px solid var(--line); border-radius: 8px;
   color: var(--ink-dim); font-family: var(--sans); font-size: 13px;
   padding: 6px 10px; outline: none; cursor: pointer; transition: border-color .15s, color .15s;
 }
 #kit-sel { color: var(--ink); max-width: 170px; text-overflow: ellipsis; }
-#kit-sel:hover, #kit-sel:focus, #view-sel:hover, #view-sel:focus { border-color: #3d414c; color: var(--ink); }
+#kit-sel:hover, #kit-sel:focus, #view-sel:hover, #view-sel:focus,
+#style-sel:hover, #style-sel:focus { border-color: #3d414c; color: var(--ink); }
 
 .icon-btn {
   background: none; border: none; border-radius: 8px;
@@ -180,6 +181,9 @@ main { flex: 1; min-height: 0; display: flex; }
   letter-spacing: 0; line-height: 1.25;
 }
 .tile.empty-note .tile-code { color: var(--ink-faint); font-weight: 400; }
+/* 纯色样式：去掉拼豆圆孔与立体光影，色块改为圆角纯色小卡 */
+.library.flat-style .bead { border-radius: 7px; box-shadow: inset 0 0 0 1px rgba(255,255,255,.14); }
+.library.flat-style .bead::after { display: none; }
 
 /* ── 空状态 ────────────────────────── */
 .lib-empty {
@@ -362,7 +366,7 @@ button, select, input, textarea, summary { font: inherit; }
 button:focus-visible, select:focus-visible, input:focus-visible,
 textarea:focus-visible, summary:focus-visible { outline: 2px solid #f3ba66; outline-offset: 2px; }
 .brand-mark h1 { color: var(--ink); font-size: 14px; letter-spacing: 0; }
-#brand-sel, #kit-sel, #view-sel, #search { min-height: 36px; }
+#brand-sel, #kit-sel, #view-sel, #style-sel, #search { min-height: 36px; }
 #view-sel { color: var(--ink-dim); }
 .icon-btn { min-width: 36px; min-height: 36px; }
 .group-head { color: var(--ink); letter-spacing: .2px; padding-top: 10px; padding-bottom: 7px; }
@@ -607,7 +611,7 @@ button.primary:disabled { background: #41434c; color: #a3a2aa; }
 
 @media (max-width: 640px) {
   .controls { width: 100%; justify-content: flex-end; gap: 6px; }
-  #brand-sel, #kit-sel, #view-sel { padding: 6px 8px; font-size: 12.5px; }
+  #brand-sel, #kit-sel, #view-sel, #style-sel { padding: 6px 8px; font-size: 12.5px; }
   #kit-sel { max-width: 132px; flex: 1 1 auto; }
   .tile-tray { top: 2px; right: 3px; font-size: 9px; }
   .tray-deck { gap: 10px; }
