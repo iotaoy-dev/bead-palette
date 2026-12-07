@@ -198,6 +198,7 @@ function renderLibrary({ scrollToHit = false } = {}) {
       : '没有匹配的颜色';
     lib.appendChild(el('div', 'lib-empty', msg));
     lib.appendChild(attribution);
+    $('#no-hit-hint')?.classList.add('hidden');
     rail.classList.add('hidden');
     return;
   }
@@ -377,7 +378,14 @@ function renderLibrary({ scrollToHit = false } = {}) {
   rail.classList.toggle('hidden', (state.view !== 'lib' && state.view !== 'tray') || groupCount <= 1);
   updateRail();
   const firstHit = lib.querySelector('.tile.search-hit');
-  lib.classList.toggle('is-searching', Boolean(firstHit));
+  const hasQuery = tokens.length > 0;
+  lib.classList.toggle('is-searching', hasQuery);
+  const noHit = $('#no-hit-hint');
+  if (noHit) {
+    const q = state.search.trim();
+    noHit.textContent = `没有匹配「${q.length > 20 ? `${q.slice(0, 20)}…` : q}」`;
+    noHit.classList.toggle('hidden', !(hasQuery && !firstHit));
+  }
   if (scrollToHit && firstHit && typeof lib.scrollTo === 'function') {
     const libRect = lib.getBoundingClientRect();
     const tileRect = firstHit.getBoundingClientRect();
