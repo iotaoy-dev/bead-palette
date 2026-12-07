@@ -162,6 +162,7 @@ test('预设套装与色盘数据完整无重复且符合 216/264 排除约束',
     ['mard-144', 144],
     ['mard-216', 216],
     ['mard-264', 264],
+    ['mard-264-1-11', 264],
   ]);
   assert.equal(presets.length, expectedCounts.size);
   for (const kit of presets) {
@@ -177,6 +178,12 @@ test('预设套装与色盘数据完整无重复且符合 216/264 排除约束',
   for (const code of ['D10', 'B9', 'C12', 'D4']) {
     assert.equal(kit264.has(resolve('MARD', code).hex), true, `264 应包含 ${code}`);
   }
+  const kit264Num = new Set(presets.find(k => k.id === 'mard-264-1-11').colors);
+  assert.equal(kit264Num.has(resolve('MARD', 'C29').hex), false, '264(1~11) 不应包含 C29');
+  for (const code of ['D10', 'B9', 'C12', 'D4']) {
+    assert.equal(kit264Num.has(resolve('MARD', code).hex), true, `264(1~11) 应包含 ${code}`);
+  }
+  assert.deepEqual([...kit264Num].sort(), [...kit264].sort(), '264(A-11) 与 264(1~11) 颜色集合应一致');
 });
 
 test('自定义套装与工作色盘支持本地持久化、容错及脏状态判定', () => {
