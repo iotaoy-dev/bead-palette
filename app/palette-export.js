@@ -11,10 +11,13 @@ function makeGpl({ brand, colors }) {
   return lines.join('\n') + '\n';
 }
 
-function makeExcel({ brand, colors }, excel) {
+function makeExcel({ brand, colors, view, workingTrays, trayMap }, excel) {
   const workbook = new excel.Workbook();
+  const hasTrays = Boolean(trayMap && trayMap.size > 0);
   const preview = workbook.addWorksheet('预览表', { views: [{ state: 'frozen', ySplit: 1, showGridLines: false }] });
-  const groups = groupBySeries(colors, brand);
+  const groups = view === 'tray' && hasTrays
+    ? groupByTray(colors, workingTrays)
+    : groupBySeries(colors, brand);
   let column = 1;
   for (const [series, items] of groups) {
     preview.getColumn(column).width = 12;
@@ -47,22 +50,32 @@ function makeExcel({ brand, colors }, excel) {
   }
 
   const sheet = workbook.addWorksheet('详细数据表', { views: [{ state: 'frozen', ySplit: 1 }] });
-  sheet.columns = [
+  const cols = [
     { header: '色样', key: 'swatch', width: 9 },
     { header: '色系', key: 'series', width: 12 },
+  ];
+  if (hasTrays) cols.push({ header: '色盘', key: 'tray', width: 12 });
+  cols.push(
     { header: '色号', key: 'code', width: 12 },
     { header: 'HEX', key: 'hex', width: 14 },
     { header: '备注', key: 'notes', width: 32 },
-  ];
+  );
+  sheet.columns = cols;
   sheet.getRow(1).font = { bold: true };
   sheet.getRow(1).height = 24;
   sheet.autoFilter = { from: { row: 1, column: 1 }, to: { row: 1, column: sheet.columns.length } };
   for (const color of colors) {
     const code = color[brand];
     const notes = !code || code === '-' ? '无色号' : codeMatches(brand, code).length > 1 ? '色号有歧义，请核对' : '';
-    const row = sheet.addRow({
-      swatch: '', series: seriesKey(code) || '—', code: displayCode(color[brand]), hex: color.hex, notes,
-    });
+    const rowData = {
+      swatch: '',
+      series: seriesKey(code) || '—',
+      code: displayCode(color[brand]),
+      hex: color.hex,
+      notes,
+    };
+    if (hasTrays) rowData.tray = trayMap.get(color.hex)?.tray.name || '—';
+    const row = sheet.addRow(rowData);
     row.height = 21;
     row.getCell('swatch').fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF' + color.hex.slice(1) } };
     row.getCell('notes').alignment = { wrapText: true, vertical: 'middle' };

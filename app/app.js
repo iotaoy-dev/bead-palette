@@ -15,6 +15,23 @@ function saveItem(key, value) {
   try { localStorage.setItem(key, value); }
   catch { /* 浏览器可能限制本地存储，会话内仍可使用 */ }
 }
+function saveWorkingTrays() {
+  saveItem('beadpal.workingTrays', JSON.stringify(serializeTrays(state.workingTrays)));
+}
+function saveCustomKits() {
+  const serialized = state.customKits.map(kit => ({
+    id: kit.id,
+    name: kit.name,
+    colors: kit.colors,
+    baseKitId: kit.baseKitId || null,
+    trays: serializeTrays(kit.trays),
+    updatedAt: kit.updatedAt || Date.now(),
+  }));
+  saveItem('beadpal.customKits', JSON.stringify(serialized));
+}
+function saveActiveKit() {
+  saveItem('beadpal.activeKit', JSON.stringify(state.activeKit));
+}
 
 // ── 工具 ──
 const $ = s => document.querySelector(s);
@@ -26,7 +43,7 @@ const el = (tag, cls, html) => {
   return n;
 };
 const codeOf = color => displayCode(color[state.brand]);
-const esc = s => s.replace(/[&<>"]/g, m => ({'&':'&','<':'<','>':'>','"':'"'}[m]));
+const esc = s => String(s).replace(/[&<>"]/g, m => ({'&':'&','<':'<','>':'>','"':'"'}[m]));
 
 let toastTimer;
 function toast(msg) {
@@ -35,6 +52,49 @@ function toast(msg) {
   t.classList.remove('hidden');
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => t.classList.add('hidden'), 2200);
+}
+
+function syncKitStatus() {
+  const dirty = isKitDirty(state.activeKit, state.customKits, state.palette, state.workingTrays);
+  const saveBtn = $('#open-save');
+  const saveLabel = $('#save-label');
+  if (saveBtn) saveBtn.classList.toggle('dirty', dirty);
+  if (saveLabel) saveLabel.textContent = dirty ? '保存*' : '保存';
+  const kitSel = $('#kit-sel');
+  if (kitSel) {
+    const activeValue = `${state.activeKit.type}:${state.activeKit.id}`;
+    const baseline = resolveKitBaseline(state.activeKit, state.customKits);
+    const opt = [...kitSel.options || []].find(o => o.value === activeValue);
+    if (opt) opt.textContent = `${baseline.name}${dirty ? ' *' : ''}`;
+  }
+}
+
+function renderKitSelect() {
+  const kitSel = $('#kit-sel');
+  if (!kitSel) return;
+  const dirty = isKitDirty(state.activeKit, state.customKits, state.palette, state.workingTrays);
+  kitSel.innerHTML = '';
+  const presetGroup = el('optgroup');
+  presetGroup.label = '预设套装';
+  for (const kit of PRESET_KITS_LIST) {
+    const active = state.activeKit.type === 'preset' && state.activeKit.id === kit.id;
+    const opt = el('option', '', esc(`${kit.name}${active && dirty ? ' *' : ''}`));
+    opt.value = `preset:${kit.id}`;
+    presetGroup.appendChild(opt);
+  }
+  kitSel.appendChild(presetGroup);
+  if (state.customKits.length) {
+    const customGroup = el('optgroup');
+    customGroup.label = '我的套装';
+    for (const kit of state.customKits) {
+      const active = state.activeKit.type === 'custom' && state.activeKit.id === kit.id;
+      const opt = el('option', '', esc(`${kit.name}${active && dirty ? ' *' : ''}`));
+      opt.value = `custom:${kit.id}`;
+      customGroup.appendChild(opt);
+    }
+    kitSel.appendChild(customGroup);
+  }
+  kitSel.value = `${state.activeKit.type}:${state.activeKit.id}`;
 }
 
 // 一次用户操作只保存一次，色板始终以 HEX 表示。
@@ -46,7 +106,10 @@ function updatePalette(hexes, selected) {
     else state.palette.delete(hex);
     changed++;
   }
-  if (changed) saveItem('beadpal.palette', JSON.stringify([...state.palette]));
+  if (changed) {
+    saveItem('beadpal.palette', JSON.stringify([...state.palette]));
+    syncKitStatus();
+  }
   return changed;
 }
 
@@ -61,26 +124,30 @@ function matchesSearch(c, token) {
   const query = normalizeCode(token);
   return displayed.includes(query) || raw.includes(token);
 }
+function currentScopeHexes() {
+  return getKitScopeHexes(state.activeKit, state.customKits, state.palette, state.workingTrays);
+}
 function exactSearchResults() {
+  const scope = currentScopeHexes();
   const matches = new Set();
   const unmatched = [];
   for (const token of searchTokens()) {
     if (token.startsWith('#')) {
       const color = /^#[0-9A-F]{6}$/.test(token) ? HEX_MAP.get(token) : null;
-      if (color) matches.add(color.hex); else unmatched.push(token);
+      if (color && (!scope || scope.has(color.hex))) matches.add(color.hex);
+      else unmatched.push(token);
       continue;
     }
     const { hex } = resolveCode(state.brand, token);
-    if (hex) matches.add(hex); else unmatched.push(token);
+    if (hex && (!scope || scope.has(hex))) matches.add(hex);
+    else unmatched.push(token);
   }
   return { matches: [...matches].filter(hex => !state.onlySel || state.palette.has(hex)), unmatched };
 }
 function addExactSearch() {
   const { matches, unmatched } = exactSearchResults();
   const added = updatePalette(matches, true);
-  const returnFocus = document.activeElement.classList.contains('search-add');
   renderLibrary();
-  if (returnFocus) $('#search').focus();
   updateCount();
   const result = added ? `已加入 ${added} 色` : matches.length ? '匹配色号已在色板中' : '没有完整匹配的色号';
   toast(unmatched.length ? `${result}；未匹配或有歧义：${unmatched.join('、')}` : result);
@@ -108,36 +175,31 @@ function updateRail() {
   for (const head of heads) {
     if (groupTop(head, lib) <= top) current = head;
   }
+  const activeTop = groupTop(current, lib);
+  const activeIds = new Set(heads.filter(h => Math.abs(groupTop(h, lib) - activeTop) <= 4).map(h => h.id));
   for (const button of $('#rail').querySelectorAll('button')) {
-    const active = button.dataset.group === current.id;
+    const active = activeIds.has(button.dataset.group);
     button.classList.toggle('active', active);
     if (active) button.setAttribute('aria-current', 'location');
     else button.removeAttribute('aria-current');
   }
 }
-function renderLibrary() {
+function renderLibrary({ scrollToHit = false } = {}) {
   const lib = $('#library');
   lib.innerHTML = '';
+  lib.classList.remove('is-searching');
   const rail = $('#rail');
   rail.innerHTML = '';
-  let colors = orderedColors(state.brand, state.view);
-  if (state.onlySel) colors = colors.filter(c => state.palette.has(c.hex));
+  const trayLookup = buildTrayLookup(state.workingTrays);
+  const scope = currentScopeHexes();
   const tokens = searchTokens();
-  if (tokens.length) colors = colors.filter(c => tokens.some(t => matchesSearch(c, t)));
-  if (tokens.length) {
-    const { matches, unmatched } = exactSearchResults();
-    const bar = el('div', 'search-results');
-    const description = el('span', '', `找到 ${colors.length} 色 · 当前视图完整匹配 ${matches.length} 色${unmatched.length ? ` · 未匹配或有歧义：${esc(unmatched.join('、'))}` : ''}`);
-    const add = el('button', 'search-add', `加入完整匹配（${matches.length}）`);
-    add.disabled = !matches.length;
-    add.addEventListener('click', addExactSearch);
-    bar.append(description, add);
-    lib.appendChild(bar);
-  }
+  let colors = orderedColors(state.brand, state.view, state.workingTrays);
+  if (scope) colors = colors.filter(c => scope.has(c.hex));
+  if (state.onlySel) colors = colors.filter(c => state.palette.has(c.hex));
 
   if (!colors.length) {
     const msg = state.onlySel && !state.palette.size
-      ? '色板还是空的。关掉"只看已选"回到全库，点击豆子加入，或用批量导入。'
+      ? '当前还没有已选颜色。关掉"只看已选"，或点底部"全选" / "导入"。'
       : '没有匹配的颜色';
     lib.appendChild(el('div', 'lib-empty', msg));
     lib.appendChild(attribution);
@@ -145,128 +207,205 @@ function renderLibrary() {
     return;
   }
 
-  const groups = state.view === 'lib'
-    ? groupBySeries(colors, state.brand)
-    : new Map([[null, colors]]);
-
   const frag = document.createDocumentFragment();
-  for (const [key, items] of groups) {
-    let updateSelBtn = null;
-    if (key) {
-      const head = el('div', 'group-head');
-      head.id = 'grp-' + key;
-      head.appendChild(el('span', '', `${esc(key)} <small>${items.length} 色</small>`));
-      const selBtn = el('button', 'grp-sel');
-      let allIn = false;
-      updateSelBtn = () => {
-        const an = items.filter(c => state.palette.has(c.hex)).length;
-        allIn = an === items.length;
-        selBtn.textContent = allIn ? (tokens.length ? '移出结果' : '移出全部') : (an ? `补全 (${items.length - an})` : (tokens.length ? '全选结果' : '全选'));
-        selBtn.title = allIn ? '移出当前显示的颜色' : '加入当前显示的颜色';
-        selBtn.setAttribute('aria-label', `${key} 系列：${selBtn.textContent}当前显示的颜色`);
-      };
-      updateSelBtn();
-      selBtn.addEventListener('click', () => {
-        if (allIn) {
-          updatePalette(items.map(c => c.hex), false);
-          toast(`已移出 ${key} 系列当前显示的 ${items.length} 色`);
-        } else {
-          const n = updatePalette(items.map(c => c.hex), true);
-          toast(n ? `${key} 系列已加入 ${n} 色` : `${key} 系列都已加入色板`);
+  let firstTile = true;
+  const createTile = (c, { showTrayBadge, dimmed, updateSelBtn }) => {
+    const code = codeOf(c);
+    const conflicts = codeMatches(state.brand, code);
+    const amb = conflicts.length > 1;
+    const isAdded = state.palette.has(c.hex);
+    const isHit = tokens.length > 0 && tokens.some(t => matchesSearch(c, t));
+    const trayInfo = trayLookup.get(c.hex);
+    const tile = el('button', 'tile' + (isAdded ? ' added' : '') + (dimmed ? ' slot-dimmed' : '') + (isHit ? ' search-hit' : ''));
+    tile.type = 'button';
+    tile.tabIndex = firstTile ? 0 : -1;
+    firstTile = false;
+    tile.setAttribute('aria-pressed', String(isAdded));
+    tile.setAttribute('aria-describedby', 'keyboard-hint');
+    const trayLabel = trayInfo ? `，${trayInfo.tray.name}` : '';
+    tile.setAttribute('aria-label', `${state.brand} ${code}${amb ? '，色号存在歧义' : ''}${trayLabel}，${c.hex}`);
+    if (code === '—') tile.classList.add('empty-note');
+    const badgeHtml = showTrayBadge && trayInfo ? `<span class="tile-tray">${esc(trayInfo.badge)}</span>` : '';
+    tile.innerHTML = `${badgeHtml}
+      <div class="bead" style="background:${c.hex}"></div>
+      <div class="tile-code">${esc(code)}${amb ? '?' : ''}</div>`;
+    const trayNote = trayInfo ? ` · ${trayInfo.tray.name}` : '';
+    if (amb) tile.title = `注意：数据源中 ${code} 对应多个颜色（${conflicts.map(color => color.hex).join(' / ')}），请以实物核对${trayNote}\n点击加入/移出 · Shift+点击连选`;
+    else tile.title = `${state.brand} ${code}${trayNote} · ${c.hex}\n点击加入/移出 · Shift+点击连选`;
+    tile.addEventListener('click', e => {
+      if (e.shiftKey && lastClickKey) {
+        // 连选：把锚点与当前块之间的所有颜色加入色板
+        const keys = [...lib.querySelectorAll('.tile:not(.slot-dimmed)')].map(t => t.dataset.key);
+        const i1 = keys.indexOf(lastClickKey), i2 = keys.indexOf(c.hex);
+        if (i1 >= 0 && i2 >= 0) {
+          const range = keys.slice(Math.min(i1, i2), Math.max(i1, i2) + 1);
+          const n = updatePalette(range, true);
+          toast(n ? `已加入 ${n} 个颜色` : '所选颜色都已在色板中');
+          lastClickKey = c.hex;
+          renderLibrary();
+          updateCount();
+          lib.querySelector(`[data-key="${c.hex}"]`)?.focus();
+          return;
         }
-        renderLibrary();
-        updateCount();
-        document.getElementById('grp-' + key)?.querySelector('.grp-sel')?.focus();
-      });
-      head.appendChild(selBtn);
-      frag.appendChild(head);
-      const rb = el('button', '', esc(key));
-      rb.title = '跳到 ' + key;
-      rb.dataset.group = head.id;
-      rb.addEventListener('click', () => {
-        lib.scrollTo({ top: groupTop(head, lib), behavior: 'smooth' });
-      });
-      rail.appendChild(rb);
+      }
+      lastClickKey = c.hex;
+      const added = !state.palette.has(c.hex);
+      updatePalette([c.hex], added);
+      if (state.onlySel) {
+        const index = [...lib.querySelectorAll('.tile')].indexOf(tile);
+        renderLibrary(); // 只看已选：移出或补回要同步刷新视图（色盘视图下更新占位状态）
+        const remaining = [...lib.querySelectorAll('.tile')];
+        (remaining[Math.min(index, remaining.length - 1)] || $('#only-sel')).focus();
+      } else {
+        tile.classList.toggle('added', added);
+        tile.setAttribute('aria-pressed', String(added));
+        if (added) { tile.classList.remove('pop'); void tile.offsetWidth; tile.classList.add('pop'); }
+        updateSelBtn?.(); // 同步所在组的全选按钮状态
+      }
+      updateCount();
+    });
+    tile.addEventListener('keydown', e => {
+      if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(e.key)) return;
+      e.preventDefault();
+      const grid = tile.closest('.tray-grid, .tray-grid-free') || lib;
+      const tiles = [...grid.querySelectorAll('.tile')];
+      const i = tiles.indexOf(tile);
+      const cols = getComputedStyle(grid).gridTemplateColumns.split(' ').length;
+      const next = e.key === 'Home' ? 0 : e.key === 'End' ? tiles.length - 1 :
+        Math.max(0, Math.min(tiles.length - 1, i + ({ ArrowLeft: -1, ArrowRight: 1, ArrowUp: -cols, ArrowDown: cols }[e.key] || 0)));
+      tile.tabIndex = -1; tiles[next].tabIndex = 0; tiles[next].focus();
+    });
+    tile.addEventListener('focus', () => {
+      for (const other of lib.querySelectorAll('.tile[tabindex="0"]')) other.tabIndex = -1;
+      tile.tabIndex = 0;
+    });
+    tile.dataset.key = c.hex;
+    return tile;
+  };
+
+  let groupCount = 0;
+  const appendGroupHead = (parent, key, railLabel, items, isPresetGrid) => {
+    const head = el('div', 'group-head');
+    const headId = `grp-${groupCount++}`;
+    head.id = headId;
+    const countText = isPresetGrid && state.onlySel
+      ? `已选 ${items.filter(c => state.palette.has(c.hex)).length} / ${items.length} 色`
+      : `${items.length} 色`;
+    head.appendChild(el('span', '', `${esc(key)} <small>${countText}</small>`));
+    const selBtn = el('button', 'grp-sel');
+    let allIn = false;
+    const updateSelBtn = () => {
+      const an = items.filter(c => state.palette.has(c.hex)).length;
+      allIn = an === items.length;
+      selBtn.textContent = allIn ? '移出全部' : (an ? `补全 (${items.length - an})` : '全选');
+      selBtn.title = allIn ? '移出当前显示的颜色' : '加入当前显示的颜色';
+      selBtn.setAttribute('aria-label', `${key}：${selBtn.textContent}当前显示的颜色`);
+    };
+    updateSelBtn();
+    selBtn.addEventListener('click', () => {
+      if (allIn) {
+        updatePalette(items.map(c => c.hex), false);
+        toast(`已移出 ${key} 当前显示的 ${items.length} 色`);
+      } else {
+        const n = updatePalette(items.map(c => c.hex), true);
+        toast(n ? `${key} 已加入 ${n} 色` : `${key} 都已加入色板`);
+      }
+      renderLibrary();
+      updateCount();
+      document.getElementById(headId)?.querySelector('.grp-sel')?.focus();
+    });
+    head.appendChild(selBtn);
+    parent.appendChild(head);
+    const rb = el('button', '', esc(railLabel || key));
+    rb.title = '跳到 ' + key;
+    rb.dataset.group = headId;
+    rb.addEventListener('click', () => {
+      lib.scrollTo({ top: groupTop(head, lib), behavior: 'smooth' });
+    });
+    rail.appendChild(rb);
+    return updateSelBtn;
+  };
+
+  if (state.view === 'tray') {
+    if (!state.workingTrays.length) {
+      lib.appendChild(el('div', 'tray-hint', '当前套装未划分色盘。可在顶栏切换预设套装，或通过「导入 → 含色盘」建立色盘。'));
     }
-    for (const c of items) {
-      const code = codeOf(c);
-      const conflicts = codeMatches(state.brand, code);
-      const amb = conflicts.length > 1;
-      const tile = el('button', 'tile' + (state.palette.has(c.hex) ? ' added' : ''));
-      tile.type = 'button';
-      tile.tabIndex = frag.querySelector('.tile') ? -1 : 0;
-      tile.setAttribute('aria-pressed', String(state.palette.has(c.hex)));
-      tile.setAttribute('aria-describedby', 'keyboard-hint');
-      tile.setAttribute('aria-label', `${state.brand} ${code}${amb ? '，色号存在歧义' : ''}，${c.hex}`);
-      if (code === '—') tile.classList.add('empty-note');
-      tile.innerHTML = `
-        <div class="bead" style="background:${c.hex}"></div>
-        <div class="tile-code">${esc(code)}${amb ? '?' : ''}</div>`;
-      if (amb) tile.title = `注意：数据源中 ${code} 对应多个颜色（${conflicts.map(color => color.hex).join(' / ')}），请以实物核对\n点击加入/移出 · Shift+点击连选`;
-      else tile.title = `${state.brand} ${code} · ${c.hex}\n点击加入/移出 · Shift+点击连选`;
-      tile.addEventListener('click', e => {
-        if (e.shiftKey && lastClickKey) {
-          // 连选：把锚点与当前块之间的所有颜色加入色板
-          const keys = [...lib.querySelectorAll('.tile')].map(t => t.dataset.key);
-          const i1 = keys.indexOf(lastClickKey), i2 = keys.indexOf(c.hex);
-          if (i1 >= 0 && i2 >= 0) {
-            const range = keys.slice(Math.min(i1, i2), Math.max(i1, i2) + 1);
-            const n = updatePalette(range, true);
-            toast(n ? `已加入 ${n} 个颜色` : '所选颜色都已在色板中');
-            lastClickKey = c.hex;
-            renderLibrary();
-            updateCount();
-            lib.querySelector(`[data-key="${c.hex}"]`)?.focus();
-            return;
-          }
+    if (state.workingTrays.length) {
+      const deck = el('div', 'tray-deck');
+      for (const tray of state.workingTrays) {
+        const items = tray.hexes.map(hex => HEX_MAP.get(hex)).filter(Boolean);
+        if (state.onlySel && !items.some(c => state.palette.has(c.hex))) continue;
+        if (!items.length) continue;
+        const isPresetGrid = Boolean(tray.preset);
+        const card = el('section', 'tray-card');
+        const updateSelBtn = appendGroupHead(card, tray.name, tray.badge || trayBadge(tray.name), items, isPresetGrid);
+        const grid = el('div', isPresetGrid ? 'tray-grid' : 'tray-grid-free');
+        for (const c of items) {
+          const dimmed = Boolean(isPresetGrid && state.onlySel && !state.palette.has(c.hex));
+          grid.appendChild(createTile(c, { showTrayBadge: false, dimmed, updateSelBtn }));
         }
-        lastClickKey = c.hex;
-        const added = !state.palette.has(c.hex);
-        updatePalette([c.hex], added);
-        if (state.onlySel) {
-          const index = [...lib.querySelectorAll('.tile')].indexOf(tile);
-          renderLibrary(); // 只看已选：移出的色块要从视图消失
-          const remaining = [...lib.querySelectorAll('.tile')];
-          (remaining[Math.min(index, remaining.length - 1)] || $('#only-sel')).focus();
-        } else {
-          tile.classList.toggle('added', added);
-          tile.setAttribute('aria-pressed', String(added));
-          if (added) { tile.classList.remove('pop'); void tile.offsetWidth; tile.classList.add('pop'); }
-          updateSelBtn?.(); // 同步所在组的全选按钮状态
-        }
-        updateCount();
-      });
-      tile.addEventListener('keydown', e => {
-        if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(e.key)) return;
-        e.preventDefault();
-        const tiles = [...lib.querySelectorAll('.tile')];
-        const i = tiles.indexOf(tile);
-        const cols = getComputedStyle(lib).gridTemplateColumns.split(' ').length;
-        const next = e.key === 'Home' ? 0 : e.key === 'End' ? tiles.length - 1 :
-          Math.max(0, Math.min(tiles.length - 1, i + ({ ArrowLeft: -1, ArrowRight: 1, ArrowUp: -cols, ArrowDown: cols }[e.key] || 0)));
-        tile.tabIndex = -1; tiles[next].tabIndex = 0; tiles[next].focus();
-      });
-      tile.addEventListener('focus', () => {
-        for (const other of lib.querySelectorAll('.tile[tabindex="0"]')) other.tabIndex = -1;
-        tile.tabIndex = 0;
-      });
-      tile.dataset.key = c.hex;
-      frag.appendChild(tile);
+        card.appendChild(grid);
+        deck.appendChild(card);
+      }
+      if (deck.children.length) frag.appendChild(deck);
+    }
+    let unassigned = orderedColors(state.brand, 'lib').filter(c => !trayLookup.has(c.hex));
+    if (scope) unassigned = unassigned.filter(c => scope.has(c.hex));
+    if (state.onlySel) unassigned = unassigned.filter(c => state.palette.has(c.hex));
+    if (unassigned.length) {
+      const key = state.workingTrays.length ? '补充色' : '未分盘';
+      const railLabel = state.workingTrays.length ? '补' : '未分';
+      const updateSelBtn = appendGroupHead(frag, key, railLabel, unassigned, false);
+      for (const c of unassigned) {
+        frag.appendChild(createTile(c, { showTrayBadge: false, dimmed: false, updateSelBtn }));
+      }
+    }
+  } else {
+    const groups = [];
+    if (state.view === 'lib') {
+      for (const [key, items] of groupBySeries(colors, state.brand)) {
+        groups.push({ key, railLabel: key, items });
+      }
+    } else {
+      groups.push({ key: null, railLabel: null, items: colors });
+    }
+    for (const { key, railLabel, items } of groups) {
+      const updateSelBtn = key ? appendGroupHead(frag, key, railLabel, items, false) : null;
+      for (const c of items) {
+        frag.appendChild(createTile(c, { showTrayBadge: true, dimmed: false, updateSelBtn }));
+      }
     }
   }
+
   lib.appendChild(frag);
   lib.appendChild(attribution);
-  rail.classList.toggle('hidden', state.view !== 'lib' || groups.size <= 1);
+  rail.classList.toggle('hidden', (state.view !== 'lib' && state.view !== 'tray') || groupCount <= 1);
   fitLastGroup();
   updateRail();
+  const firstHit = lib.querySelector('.tile.search-hit');
+  lib.classList.toggle('is-searching', Boolean(firstHit));
+  if (scrollToHit && firstHit && typeof lib.scrollTo === 'function') {
+    const libRect = lib.getBoundingClientRect();
+    const tileRect = firstHit.getBoundingClientRect();
+    const targetTop = lib.scrollTop + tileRect.top - libRect.top - (lib.clientHeight - tileRect.height) / 2;
+    lib.scrollTo({ top: Math.max(0, targetTop), behavior: 'smooth' });
+    void firstHit.offsetWidth;
+    firstHit.classList.add('hit-pulse');
+  }
 }
 
 // ── 顶栏计数 ──
 function updateCount() {
+  const scope = currentScopeHexes();
+  const baseline = resolveKitBaseline(state.activeKit, state.customKits);
+  const dirty = isKitDirty(state.activeKit, state.customKits, state.palette, state.workingTrays);
+  const allSelected = scope
+    ? scope.size > 0 && [...scope].every(hex => state.palette.has(hex))
+    : state.palette.size === BEAD_DATA.length;
   $('#sel-count').textContent = state.palette.size;
-  $('#open-export').disabled = !state.palette.size;
+  $('#open-save').disabled = state.palette.size === 0 && !dirty && !baseline.isCustom;
   $('#deselect-all').disabled = !state.palette.size;
-  $('#select-all').disabled = state.palette.size === BEAD_DATA.length;
+  $('#select-all').disabled = allSelected;
 }
 
 // 文件生成使用点击时的品牌、排序和已选颜色。
@@ -282,58 +421,160 @@ function downloadPalette(content, type, filename, count) {
 
 // ── 候选 → 核对列表 ──
 let candidates = []; // 有效条目直接携带 HEX，核对期间使用当前品牌。
+let importMode = 'codes'; // 'codes' | 'trays'
+let trayReview = null; // { hasExplicitTrays, trays: [{ name, items }] }
+let reviewSource = 'paste';
+
+function makeIssueRow(c, trayLabel, onFix, onRemove) {
+  const row = el('div', 'rv-row invalid');
+  const ambNote = c.issue || (c.ambiguous ? '色号对应多个颜色，请在全库核对' : c.unparsed ? '未解析，请返回修改' : '色号不存在');
+  const trayTag = trayLabel ? `<span class="rv-issue-tray">${esc(trayLabel)}</span>` : '';
+  row.innerHTML = `${trayTag}<div class="rv-code">${esc(c.code)}${c.ambiguous ? '?' : ''}</div><div class="rv-status">${esc(ambNote)}</div>`;
+  if (!c.ambiguous && !c.unparsed) {
+    const sugs = el('div', 'rv-sugs');
+    for (const suggestion of suggest(c.code, state.brand)) {
+      const { hex: shex, code } = resolveCode(state.brand, suggestion);
+      const chip = el('button', 'rv-sug', `<i class="mini-swatch" style="background:${shex}"></i>${esc(code)}`);
+      chip.title = `替换为 ${code}（${shex}）`;
+      chip.addEventListener('click', () => onFix(code, shex));
+      sugs.appendChild(chip);
+    }
+    row.appendChild(sugs);
+  }
+  row.appendChild(onRemove);
+  return row;
+}
+
+function makeRemoveBtn(label, onClick) {
+  const rm = el('button', 'rv-remove', '✕');
+  rm.type = 'button';
+  rm.title = '移除这条';
+  rm.setAttribute('aria-label', `移除 ${label}`);
+  rm.addEventListener('click', onClick);
+  return rm;
+}
+
+function makeValidCard(c, rmBtn) {
+  const hex = c.hex;
+  const inPal = state.palette.has(hex);
+  const card = el('div', 'review-tile' + (inPal ? ' in-palette' : ''));
+  card.innerHTML = `<span class="rv-swatch" style="background:${hex}" aria-hidden="true"></span><span class="review-code">${esc(c.code)}</span>${inPal ? '<span class="review-existing">已加入</span>' : ''}`;
+  card.title = `${c.code} · ${hex}${inPal ? ' · 已在色板中' : ''}`;
+  card.appendChild(rmBtn);
+  return card;
+}
+
 function buildReview() {
-  const seen = new Set();
-  candidates = candidates.filter(c => {
-    const k = c.hex ? `hex:${c.hex}` : `issue:${c.code}:${c.issue || ''}`;
-    if (seen.has(k)) return false;
-    seen.add(k);
-    return true;
-  });
   const list = $('#review-list');
   const previousScroll = list.scrollTop;
   list.innerHTML = '';
+
+  if (reviewSource === 'tray' && trayReview) {
+    const mergedAll = [];
+    const issueEntries = [];
+    for (const tray of trayReview.trays) {
+      const { unique, merged } = dedupeCandidates(tray.items);
+      tray.items = unique;
+      mergedAll.push(...merged);
+      for (const item of tray.items) {
+        if (!item.hex) issueEntries.push({ tray, item });
+      }
+    }
+    if (!trayReview.hasExplicitTrays && trayReview.trays.length === 1) {
+      list.appendChild(el('p', 'review-notice', '未检测到盘名标题，已暂归入「导入盘 1」，可直接修改下方盘名。'));
+    }
+    if (mergedAll.length) {
+      const codes = [...new Set(mergedAll.map(c => c.code))];
+      list.appendChild(el('p', 'review-notice',
+        `已自动合并 ${mergedAll.length} 个重复色号：${codes.map(esc).join('、')}`));
+    }
+    if (issueEntries.length) {
+      const section = el('section', 'review-section review-issues');
+      section.appendChild(el('h4', 'review-section-title', `需要处理 <span>${issueEntries.length}</span>`));
+      for (const { tray, item } of issueEntries) {
+        const rm = makeRemoveBtn(item.code, () => {
+          tray.items = tray.items.filter(x => x !== item);
+          buildReview();
+          $('#review-list').focus();
+        });
+        section.appendChild(makeIssueRow(item, tray.name, (code, shex) => {
+          item.code = code;
+          item.hex = shex;
+          buildReview();
+          $('#review-list').focus();
+        }, rm));
+      }
+      list.appendChild(section);
+    }
+
+    const activeTrays = trayReview.trays.filter(t => t.items.some(c => c.hex));
+    const allValidHexes = new Set();
+    let totalValid = 0;
+    for (const tray of activeTrays) {
+      const valid = tray.items.filter(c => c.hex);
+      totalValid += valid.length;
+      for (const c of valid) allValidHexes.add(c.hex);
+      const section = el('section', 'review-section review-tray-group');
+      const head = el('div', 'review-tray-head');
+      const nameInput = el('input', 'rv-tray-name');
+      nameInput.type = 'text';
+      nameInput.maxLength = 24;
+      nameInput.value = tray.name;
+      nameInput.setAttribute('aria-label', '色盘名称');
+      nameInput.addEventListener('input', () => { tray.name = nameInput.value; });
+      head.append(nameInput, el('span', 'rv-tray-count', `${valid.length} 色`));
+      section.appendChild(head);
+      const grid = el('div', 'review-grid');
+      for (const c of valid) {
+        const rm = makeRemoveBtn(c.code, () => {
+          tray.items = tray.items.filter(x => x !== c);
+          buildReview();
+          $('#review-list').focus();
+        });
+        grid.appendChild(makeValidCard(c, rm));
+      }
+      section.appendChild(grid);
+      list.appendChild(section);
+    }
+    if (!totalValid && !issueEntries.length) {
+      list.appendChild(el('p', 'review-empty', '没有待加入的颜色，请返回修改。'));
+    }
+    list.scrollTop = previousScroll;
+    $('#review-stat').innerHTML = `有效 <b class="ok">${totalValid}</b>（${activeTrays.length} 盘） / 待处理 <b class="bad">${issueEntries.length}</b>`;
+    const newCount = [...allValidHexes].filter(hex => !state.palette.has(hex)).length;
+    $('#review-add').textContent = `加入色板并应用色盘（新增 ${newCount}）`;
+    $('#review-add').disabled = totalValid === 0;
+    $('#review').classList.remove('hidden');
+    $('#tab-import').classList.add('hidden');
+    $('#modal').classList.add('reviewing');
+    return;
+  }
+
+  const { unique, merged } = dedupeCandidates(candidates);
+  candidates = unique;
+  if (merged.length) {
+    const codes = [...new Set(merged.map(c => c.code))];
+    list.appendChild(el('p', 'review-notice',
+      `已自动合并 ${merged.length} 个重复色号：${codes.map(esc).join('、')}`));
+  }
   const validItems = candidates.filter(c => c.hex);
   const invalidItems = candidates.filter(c => !c.hex);
-
-  function removeButton(c) {
-    const rm = el('button', 'rv-remove', '✕');
-    rm.type = 'button';
-    rm.title = '移除这条';
-    rm.setAttribute('aria-label', `移除 ${c.code}`);
-    rm.addEventListener('click', () => {
-      candidates = candidates.filter(x => x !== c);
-      buildReview();
-      $('#review-list').focus();
-    });
-    return rm;
-  }
 
   if (invalidItems.length) {
     const section = el('section', 'review-section review-issues');
     section.appendChild(el('h4', 'review-section-title', `需要处理 <span>${invalidItems.length}</span>`));
     for (const c of invalidItems) {
-      const row = el('div', 'rv-row invalid');
-      const ambNote = c.issue || (c.ambiguous ? '色号对应多个颜色，请在全库核对' : c.unparsed ? '未解析，请返回修改' : '色号不存在');
-      row.innerHTML = `<div class="rv-code">${esc(c.code)}${c.ambiguous ? '?' : ''}</div><div class="rv-status">${esc(ambNote)}</div>`;
-      if (!c.ambiguous && !c.unparsed) {
-        const sugs = el('div', 'rv-sugs');
-        for (const suggestion of suggest(c.code, state.brand)) {
-          const { hex: shex, code } = resolveCode(state.brand, suggestion);
-          const chip = el('button', 'rv-sug', `<i class="mini-swatch" style="background:${shex}"></i>${esc(code)}`);
-          chip.title = `替换为 ${code}（${shex}）`;
-          chip.addEventListener('click', () => {
-            c.code = code;
-            c.hex = shex;
-            buildReview();
-            $('#review-list').focus();
-          });
-          sugs.appendChild(chip);
-        }
-        row.appendChild(sugs);
-      }
-      row.appendChild(removeButton(c));
-      section.appendChild(row);
+      const rm = makeRemoveBtn(c.code, () => {
+        candidates = candidates.filter(x => x !== c);
+        buildReview();
+        $('#review-list').focus();
+      });
+      section.appendChild(makeIssueRow(c, '', (code, shex) => {
+        c.code = code;
+        c.hex = shex;
+        buildReview();
+        $('#review-list').focus();
+      }, rm));
     }
     list.appendChild(section);
   }
@@ -343,13 +584,12 @@ function buildReview() {
     section.appendChild(el('h4', 'review-section-title', `有效色 <span>${validItems.length}</span>`));
     const grid = el('div', 'review-grid');
     for (const c of validItems) {
-      const hex = c.hex;
-      const inPal = state.palette.has(hex);
-      const card = el('div', 'review-tile' + (inPal ? ' in-palette' : ''));
-      card.innerHTML = `<span class="rv-swatch" style="background:${hex}" aria-hidden="true"></span><span class="review-code">${esc(c.code)}</span>${inPal ? '<span class="review-existing">已加入</span>' : ''}`;
-      card.title = `${c.code} · ${hex}${inPal ? ' · 已在色板中' : ''}`;
-      card.appendChild(removeButton(c));
-      grid.appendChild(card);
+      const rm = makeRemoveBtn(c.code, () => {
+        candidates = candidates.filter(x => x !== c);
+        buildReview();
+        $('#review-list').focus();
+      });
+      grid.appendChild(makeValidCard(c, rm));
     }
     section.appendChild(grid);
     list.appendChild(section);
@@ -368,13 +608,39 @@ function buildReview() {
 // ── 给 Agent 的提示词 ──
 // 只要求返回色号（品牌由用户在工具中确认；要求越简单，AI 遵循度越高）；
 // 保留标签排版（矩阵按行列换行），方便用户对照原图逐位核对
-function agentPrompt() {
+function agentPrompt(mode = importMode) {
+  if (mode === 'trays') {
+    return [
+      '请按色盘逐盘识别这些拼豆色卡照片中的所有色号。',
+      '注意：标签可能是旋转的，请先转正再识别；只认印在彩色六边形色块里的色号，忽略其他文字。',
+      '每盘先单独占一行写明盘名（如 盘1: 或 盘A:；如果照片上没有标注盘名，请按 盘1、盘2 顺序命名）。',
+      '接着按标签上的行列排版输出该盘色号：每行对应标签上的一行，行内色号用逗号分隔；数字前不补 0（如 C2 而非 C02）。',
+      '不要附加任何其他文字。',
+    ].join('\n');
+  }
   return [
     '请识别这些拼豆色卡标签照片中的所有色号。',
     '注意：标签可能是旋转的，请先转正再识别；只认印在彩色六边形色块里的色号，忽略其他文字。',
     '色号按标签原样输出（数字前不补 0，如 C2 而非 C02）。',
     '输出时保留标签上的排版：如果色号是矩阵/行列排列，每行对应标签上的一行，行内色号用逗号分隔；不要附加任何其他文字。',
   ].join('\n');
+}
+
+function applyImportMode(mode) {
+  importMode = mode === 'trays' ? 'trays' : 'codes';
+  const isTrays = importMode === 'trays';
+  $('#mode-codes').classList.toggle('on', !isTrays);
+  $('#mode-codes').setAttribute('aria-pressed', String(!isTrays));
+  $('#mode-trays').classList.toggle('on', isTrays);
+  $('#mode-trays').setAttribute('aria-pressed', String(isTrays));
+  $('#agent-prompt').textContent = agentPrompt(importMode);
+  $('#paste-area').placeholder = isTrays
+    ? '盘1:\nB3, C3, D9, E2, G1, A4\nB5, C5, D6, E4, G5, A6'
+    : 'A1, A5, B12, C2, E7';
+  $('#paste-mode-hint').textContent = isTrays
+    ? '请按色盘分组粘贴该品牌的色号。'
+    : '请粘贴该品牌的色号。';
+  $('#import-secondary').classList.toggle('hidden', isTrays);
 }
 
 // ── 事件绑定 ──
@@ -400,6 +666,100 @@ function bind() {
     updateCount();
     toast(state.palette.size ? `已切换到 ${state.brand}，保留 ${state.palette.size} 个已选颜色` : `已切换到 ${state.brand}`);
   });
+
+  // 轻量确认 / 命名弹窗
+  const kitDialog = $('#kit-dialog');
+  let kitDialogHandler = null;
+  let kitDialogReturnFocus = null;
+  const closeKitDialog = (restoreFocus = true) => {
+    kitDialog.classList.add('hidden');
+    kitDialogHandler = null;
+    if (restoreFocus && kitDialogReturnFocus) kitDialogReturnFocus.focus();
+    kitDialogReturnFocus = null;
+  };
+  const openKitDialog = ({ title, msg, inputValue, placeholder, confirmText, danger, returnFocus, onConfirm }) => {
+    kitDialogReturnFocus = returnFocus || document.activeElement;
+    kitDialogHandler = onConfirm;
+    $('#kit-dialog-title').textContent = title;
+    const msgEl = $('#kit-dialog-msg');
+    if (msg) { msgEl.textContent = msg; msgEl.classList.remove('hidden'); }
+    else msgEl.classList.add('hidden');
+    const inputWrap = $('#kit-dialog-input-wrap');
+    const inputEl = $('#kit-dialog-input');
+    if (inputValue != null) {
+      inputWrap.classList.remove('hidden');
+      inputEl.value = inputValue;
+      inputEl.placeholder = placeholder || '输入套装名称';
+    } else {
+      inputWrap.classList.add('hidden');
+    }
+    const confirmBtn = $('#kit-dialog-confirm');
+    confirmBtn.textContent = confirmText || '确定';
+    confirmBtn.classList.toggle('danger', Boolean(danger));
+    kitDialog.classList.remove('hidden');
+    if (inputValue != null) { inputEl.focus(); inputEl.select(); }
+    else confirmBtn.focus();
+  };
+  $('#kit-dialog-close').addEventListener('click', () => closeKitDialog(true));
+  $('#kit-dialog-cancel').addEventListener('click', () => closeKitDialog(true));
+  kitDialog.addEventListener('click', e => { if (e.target === kitDialog) closeKitDialog(true); });
+  kitDialog.addEventListener('keydown', e => {
+    if (e.key === 'Escape') { e.preventDefault(); closeKitDialog(true); return; }
+    if (e.key !== 'Tab') return;
+    const focusable = [...kitDialog.querySelectorAll('button:not(:disabled), input')].filter(n => n.getClientRects().length);
+    if (!focusable.length) return;
+    const first = focusable[0], last = focusable[focusable.length - 1];
+    if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+    else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+  });
+  $('#kit-dialog-form').addEventListener('submit', e => {
+    e.preventDefault();
+    if (!kitDialogHandler) return;
+    const inputWrap = $('#kit-dialog-input-wrap');
+    const val = inputWrap.classList.contains('hidden') ? null : $('#kit-dialog-input').value.trim();
+    if (val === '') { toast('请输入套装名称'); $('#kit-dialog-input').focus(); return; }
+    const cb = kitDialogHandler;
+    closeKitDialog(true);
+    cb(val);
+  });
+
+  // 套装应用 & 顶栏纯切换
+  const applyKit = (type, id) => {
+    const baseline = resolveKitBaseline({ type, id }, state.customKits);
+    state.activeKit = baseline.ref;
+    state.palette = new Set(baseline.colors);
+    state.workingTrays = baseline.trays.map(t => t.preset ? t : { ...t, hexes: [...t.hexes] });
+    lastClickKey = null;
+    saveActiveKit();
+    saveItem('beadpal.palette', JSON.stringify([...state.palette]));
+    saveWorkingTrays();
+    renderKitSelect();
+    syncKitStatus();
+    renderLibrary();
+    updateCount();
+    toast(state.palette.size ? `已切换到 ${baseline.name}（${state.palette.size} 色）` : `已切换到 ${baseline.name}`);
+  };
+  $('#kit-sel').addEventListener('change', e => {
+    const [type, ...rest] = e.target.value.split(':');
+    const id = rest.join(':');
+    if (type === state.activeKit.type && id === state.activeKit.id) return;
+    const curBaseline = resolveKitBaseline(state.activeKit, state.customKits);
+    const nextBaseline = resolveKitBaseline({ type, id }, state.customKits);
+    if (isKitDirty(state.activeKit, state.customKits, state.palette, state.workingTrays)) {
+      renderKitSelect(); // 暂保持当前选项，确认后再切换
+      openKitDialog({
+        title: '切换套装',
+        msg: `当前对「${curBaseline.name}」的修改尚未保存。确定要放弃修改并切换到「${nextBaseline.name}」吗？`,
+        confirmText: '放弃并切换',
+        danger: true,
+        returnFocus: $('#kit-sel'),
+        onConfirm: () => applyKit(type, id),
+      });
+      return;
+    }
+    applyKit(type, id);
+  });
+
   // 视图排序（下拉）
   $('#view-sel').value = state.view;
   $('#view-sel').addEventListener('change', e => {
@@ -431,69 +791,184 @@ function bind() {
     if (!searchBox.value.trim()) searchWrap.classList.remove('open');
   });
   searchBox.addEventListener('keydown', e => {
-    if (e.key === 'Escape') { closeSearch(); searchBox.blur(); }
-  });
-  searchBox.addEventListener('input', e => {
-    state.search = e.target.value;
-    renderLibrary();
-  });
-  searchBox.addEventListener('keydown', e => {
-    if (e.key === 'Enter' && searchTokens().length) {
+    if (e.key === 'Escape') { e.preventDefault(); closeSearch(); searchBox.blur(); }
+    else if (e.key === 'Enter' && searchTokens().length) {
       e.preventDefault();
       addExactSearch();
     }
   });
+  searchBox.addEventListener('input', e => {
+    state.search = e.target.value;
+    renderLibrary({ scrollToHit: true });
+  });
+  document.addEventListener('keydown', e => {
+    if (e.key !== 'Escape' || e.defaultPrevented) return;
+    if (!modal.classList.contains('hidden') || !kitDialog.classList.contains('hidden') || !saveMenu.classList.contains('hidden')) return;
+    if (state.search || searchWrap.classList.contains('open')) {
+      e.preventDefault();
+      closeSearch();
+      if (document.activeElement === searchBox) searchBox.blur();
+    }
+  });
   $('#library').addEventListener('scroll', updateRail, { passive: true });
   window.addEventListener('resize', () => { fitLastGroup(); updateRail(); });
-  // 导出 / 清空
-  const exportControl = $('#export-control');
-  const exportMenu = $('#export-menu');
-  const exportButton = $('#open-export');
-  const closeExport = (restoreFocus = false) => {
-    exportMenu.classList.add('hidden');
-    exportButton.setAttribute('aria-expanded', 'false');
-    if (restoreFocus) exportButton.focus();
+
+  // 底部 Dock 统一保存 / 导出上拉菜单
+  const saveControl = $('#save-control');
+  const saveMenu = $('#save-menu');
+  const saveButton = $('#open-save');
+  const closeSaveMenu = (restoreFocus = false) => {
+    saveMenu.classList.add('hidden');
+    saveButton.setAttribute('aria-expanded', 'false');
+    if (restoreFocus) saveButton.focus();
   };
-  exportButton.addEventListener('click', () => {
-    if (!exportMenu.classList.contains('hidden')) { closeExport(); return; }
-    exportMenu.classList.remove('hidden');
-    exportButton.setAttribute('aria-expanded', 'true');
-    $('#export-gpl').focus();
+  const buildSaveMenu = () => {
+    saveMenu.innerHTML = '';
+    const baseline = resolveKitBaseline(state.activeKit, state.customKits);
+    const dirty = isKitDirty(state.activeKit, state.customKits, state.palette, state.workingTrays);
+    const canSaveAs = state.palette.size > 0 || state.workingTrays.length > 0;
+    const canExport = state.palette.size > 0;
+
+    const addSectionTitle = text => saveMenu.appendChild(el('div', 'dock-menu-title', esc(text)));
+    const addMenuItem = (label, onClick, { disabled = false, danger = false, suffix = '' } = {}) => {
+      const html = suffix ? `${esc(label)}<span>${esc(suffix)}</span>` : esc(label);
+      const btn = el('button', danger ? 'danger' : '', html);
+      btn.type = 'button';
+      btn.role = 'menuitem';
+      btn.disabled = disabled;
+      btn.addEventListener('click', () => { closeSaveMenu(true); onClick(); });
+      saveMenu.appendChild(btn);
+    };
+
+    const doSaveAs = () => {
+      const suggestName = baseline.isCustom
+        ? `${baseline.name} 副本`
+        : (baseline.ref.id === DEFAULT_KIT_REF.id ? '' : `我的 ${baseline.name}`);
+      openKitDialog({
+        title: '另存为新套装',
+        inputValue: suggestName,
+        placeholder: '输入套装名称，例如：我的 144 常用',
+        confirmText: '保存',
+        returnFocus: saveButton,
+        onConfirm: name => {
+          const id = `custom-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+          const newKit = {
+            id,
+            name,
+            colors: [...state.palette],
+            baseKitId: baseline.isCustom ? null : baseline.ref.id,
+            trays: state.workingTrays.map(t => t.preset ? t : { ...t, hexes: [...t.hexes] }),
+            updatedAt: Date.now(),
+          };
+          state.customKits.push(newKit);
+          state.activeKit = { type: 'custom', id };
+          saveCustomKits();
+          saveActiveKit();
+          renderKitSelect();
+          syncKitStatus();
+          updateCount();
+          toast(`已保存自定义套装「${name}」`);
+        },
+      });
+    };
+
+    addSectionTitle('存到我的套装');
+    if (baseline.isCustom) {
+      addMenuItem('保存当前修改', () => {
+        const target = state.customKits.find(k => k.id === baseline.ref.id);
+        if (!target) return;
+        target.colors = [...state.palette];
+        target.trays = state.workingTrays.map(t => t.preset ? t : { ...t, hexes: [...t.hexes] });
+        target.updatedAt = Date.now();
+        saveCustomKits();
+        renderKitSelect();
+        syncKitStatus();
+        updateCount();
+        toast(`已保存「${target.name}」`);
+      }, { disabled: !dirty });
+      addMenuItem('另存为新套装…', doSaveAs, { disabled: !canSaveAs });
+      if (dirty) addMenuItem('还原修改', () => applyKit('custom', baseline.ref.id));
+      addMenuItem('重命名…', () => {
+        openKitDialog({
+          title: '重命名套装',
+          inputValue: baseline.name,
+          placeholder: '输入新名称',
+          confirmText: '确定',
+          returnFocus: saveButton,
+          onConfirm: name => {
+            const target = state.customKits.find(k => k.id === baseline.ref.id);
+            if (!target) return;
+            target.name = name;
+            target.updatedAt = Date.now();
+            saveCustomKits();
+            renderKitSelect();
+            syncKitStatus();
+            toast(`已重命名为「${name}」`);
+          },
+        });
+      });
+      addMenuItem('删除此套装', () => {
+        openKitDialog({
+          title: '删除套装',
+          msg: `确定要删除自定义套装「${baseline.name}」吗？此操作无法撤销。`,
+          confirmText: '删除',
+          danger: true,
+          returnFocus: saveButton,
+          onConfirm: () => {
+            state.customKits = state.customKits.filter(k => k.id !== baseline.ref.id);
+            saveCustomKits();
+            applyKit('preset', DEFAULT_KIT_REF.id);
+            toast(`已删除「${baseline.name}」`);
+          },
+        });
+      }, { danger: true });
+    } else {
+      addMenuItem('另存为新套装…', doSaveAs, { disabled: !canSaveAs });
+      if (dirty) addMenuItem('还原预设', () => applyKit('preset', baseline.ref.id));
+    }
+
+    saveMenu.appendChild(el('div', 'dock-menu-sep'));
+    addSectionTitle(`存为文件（${state.palette.size} 色）`);
+    addMenuItem('GPL 色板', () => {
+      try {
+        const snapshot = paletteForExport(state.brand, state.view, state.palette, state.workingTrays);
+        const count = snapshot.colors.length;
+        downloadPalette(makeGpl(snapshot), 'text/plain', `${snapshot.brand}-${count}.gpl`, count);
+      } catch (error) { console.error(error); toast('导出失败，请重试'); }
+    }, { disabled: !canExport, suffix: '.gpl' });
+    addMenuItem('Excel 表格', async () => {
+      try {
+        const snapshot = paletteForExport(state.brand, state.view, state.palette, state.workingTrays);
+        const count = snapshot.colors.length;
+        const bytes = await makeExcel(snapshot, ExcelJS).xlsx.writeBuffer();
+        downloadPalette(bytes, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', `${snapshot.brand}-${count}.xlsx`, count);
+      } catch (error) { console.error(error); toast('Excel 导出失败，请重试'); }
+    }, { disabled: !canExport, suffix: '.xlsx' });
+  };
+  saveButton.addEventListener('click', () => {
+    if (!saveMenu.classList.contains('hidden')) { closeSaveMenu(); return; }
+    clearTimeout(toastTimer);
+    $('#toast').classList.add('hidden');
+    buildSaveMenu();
+    saveMenu.classList.remove('hidden');
+    saveButton.setAttribute('aria-expanded', 'true');
+    saveMenu.querySelector('button:not(:disabled)')?.focus();
   });
-  document.addEventListener('click', e => { if (!exportControl.contains(e.target)) closeExport(); });
-  document.addEventListener('focusin', e => { if (!exportControl.contains(e.target)) closeExport(); });
-  exportControl.addEventListener('keydown', e => {
-    if (e.key === 'Escape' && !exportMenu.classList.contains('hidden')) {
-      e.preventDefault(); closeExport(true);
+  document.addEventListener('click', e => { if (!saveControl.contains(e.target)) closeSaveMenu(); });
+  document.addEventListener('focusin', e => { if (!saveControl.contains(e.target)) closeSaveMenu(); });
+  saveControl.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && !saveMenu.classList.contains('hidden')) {
+      e.preventDefault(); closeSaveMenu(true);
     }
   });
-  $('#export-gpl').addEventListener('click', () => {
-    closeExport(true);
-    try {
-      const snapshot = paletteForExport(state.brand, state.view, state.palette);
-      const count = snapshot.colors.length;
-      downloadPalette(makeGpl(snapshot), 'text/plain', `${snapshot.brand}-${count}.gpl`, count);
-    } catch (error) { console.error(error); toast('导出失败，请重试'); }
-  });
-  $('#export-xlsx').addEventListener('click', async () => {
-    const button = $('#export-xlsx');
-    button.disabled = true;
-    closeExport(true);
-    try {
-      const snapshot = paletteForExport(state.brand, state.view, state.palette);
-      const count = snapshot.colors.length;
-      const bytes = await makeExcel(snapshot, ExcelJS).xlsx.writeBuffer();
-      downloadPalette(bytes, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', `${snapshot.brand}-${count}.xlsx`, count);
-    }
-    catch (error) { console.error(error); toast('Excel 导出失败，请重试'); }
-    finally { button.disabled = false; }
-  });
-  // 全选 / 全不选始终作用于整个色库，不受搜索和视图过滤影响。
+  // 全选 / 全不选作用于当前套装范围内的颜色。
   $('#select-all').addEventListener('click', () => {
-    const added = updatePalette(HEX_MAP.keys(), true);
+    const scope = currentScopeHexes();
+    const targetHexes = scope ? scope : HEX_MAP.keys();
+    const added = updatePalette(targetHexes, true);
     updateCount();
     renderLibrary();
-    toast(`已将全库加入色板，新增 ${added} 色`);
+    toast(scope ? `已选中当前套装全部颜色，新增 ${added} 色` : `已将全库加入色板，新增 ${added} 色`);
   });
   $('#deselect-all').addEventListener('click', () => {
     const removed = updatePalette(state.palette, false);
@@ -505,10 +980,10 @@ function bind() {
   // 弹窗
   const modal = $('#modal');
   let importRequest = 0;
-  let reviewSource = 'paste';
   const showImport = () => {
     importRequest++;
     candidates = [];
+    trayReview = null;
     $('#review').classList.add('hidden');
     $('#tab-import').classList.remove('hidden');
     modal.classList.remove('reviewing');
@@ -523,6 +998,8 @@ function bind() {
     showImport();
     $('#modal-close').focus();
   });
+  $('#mode-codes').addEventListener('click', () => applyImportMode('codes'));
+  $('#mode-trays').addEventListener('click', () => applyImportMode('trays'));
   $('#modal-close').addEventListener('click', closeModal);
   modal.addEventListener('click', e => { if (e.target === modal) closeModal(); });
   modal.addEventListener('keydown', e => {
@@ -539,7 +1016,7 @@ function bind() {
   // 提示词复制
   $('#copy-prompt').addEventListener('click', async () => {
     try {
-      await navigator.clipboard.writeText(agentPrompt());
+      await navigator.clipboard.writeText(agentPrompt(importMode));
       toast('提示词已复制，粘贴给 AI 助手即可');
     } catch (e) {
       // file:// 下可能被拒绝，退化为选中文本
@@ -553,9 +1030,18 @@ function bind() {
   });
   const showReview = (items, source) => {
     candidates = items;
+    trayReview = null;
     reviewSource = source;
     const label = source === 'gpl' ? '校验 GPL 色板' : '校验识别结果';
     $('#review-heading').textContent = `${label} · ${state.brand}`;
+    buildReview();
+    $('#review-cancel').focus();
+  };
+  const showTrayReview = (parsed) => {
+    candidates = [];
+    trayReview = parsed;
+    reviewSource = 'tray';
+    $('#review-heading').textContent = `校验识别结果 · ${state.brand}（含色盘）`;
     buildReview();
     $('#review-cancel').focus();
   };
@@ -579,14 +1065,39 @@ function bind() {
     const text = $('#paste-area').value.trim();
     if (!text) return toast('请先粘贴内容');
     try {
-      const items = parsePaste(text, state.brand);
-      if (!items.length) return toast('没有解析出色号');
-      showReview(items, 'paste');
+      if (importMode === 'trays') {
+        const parsed = parseTrayPaste(text, state.brand);
+        if (!parsed.trays.length) return toast('没有解析出色号');
+        showTrayReview(parsed);
+      } else {
+        const items = parsePaste(text, state.brand);
+        if (!items.length) return toast('没有解析出色号');
+        showReview(items, 'paste');
+      }
     } catch (error) {
       toast(error.message || '解析失败，请检查粘贴内容');
     }
   });
   $('#review-add').addEventListener('click', () => {
+    if (reviewSource === 'tray' && trayReview) {
+      const importedTrays = trayReview.trays
+        .map((tray, i) => ({
+          name: String(tray.name || '').trim() || `导入盘 ${i + 1}`,
+          hexes: [...new Set(tray.items.filter(c => c.hex).map(c => c.hex))],
+        }))
+        .filter(t => t.hexes.length);
+      const allHexes = importedTrays.flatMap(t => t.hexes);
+      const n = updatePalette(allHexes, true);
+      state.workingTrays = mergeWorkingTrays(state.workingTrays, importedTrays);
+      saveWorkingTrays();
+      closeModal();
+      syncKitStatus();
+      renderKitSelect();
+      updateCount();
+      renderLibrary();
+      toast(`已应用 ${importedTrays.length} 个色盘${n ? `，新增 ${n} 色` : ''}`);
+      return;
+    }
     const n = updatePalette(candidates.map(c => c.hex), true);
     closeModal();
     updateCount();
@@ -596,7 +1107,9 @@ function bind() {
 }
 
 bind();
-$('#agent-prompt').textContent = agentPrompt();
+applyImportMode('codes');
+renderKitSelect();
+syncKitStatus();
 $('#paste-brand').textContent = state.brand;
 renderLibrary();
 updateCount();
