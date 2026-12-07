@@ -55,7 +55,9 @@ function toast(msg) {
 }
 
 function syncKitStatus() {
-  const dirty = isKitDirty(state.activeKit, state.customKits, state.palette, state.workingTrays);
+  // 预设套装的调整视为一次性操作，不做未保存检查；仅自定义套装提示 dirty
+  const baseline = resolveKitBaseline(state.activeKit, state.customKits);
+  const dirty = baseline.isCustom && isKitDirty(state.activeKit, state.customKits, state.palette, state.workingTrays);
   const saveBtn = $('#open-save');
   const saveLabel = $('#save-label');
   if (saveBtn) saveBtn.classList.toggle('dirty', dirty);
@@ -63,7 +65,6 @@ function syncKitStatus() {
   const kitSel = $('#kit-sel');
   if (kitSel) {
     const activeValue = `${state.activeKit.type}:${state.activeKit.id}`;
-    const baseline = resolveKitBaseline(state.activeKit, state.customKits);
     const opt = [...kitSel.options || []].find(o => o.value === activeValue);
     if (opt) opt.textContent = `${baseline.name}${dirty ? ' *' : ''}`;
   }
@@ -72,7 +73,8 @@ function syncKitStatus() {
 function renderKitSelect() {
   const kitSel = $('#kit-sel');
   if (!kitSel) return;
-  const dirty = isKitDirty(state.activeKit, state.customKits, state.palette, state.workingTrays);
+  const baseline = resolveKitBaseline(state.activeKit, state.customKits);
+  const dirty = baseline.isCustom && isKitDirty(state.activeKit, state.customKits, state.palette, state.workingTrays);
   kitSel.innerHTML = '';
   const presetGroup = el('optgroup');
   presetGroup.label = '预设套装';
@@ -747,7 +749,8 @@ function bind() {
     if (type === state.activeKit.type && id === state.activeKit.id) return;
     const curBaseline = resolveKitBaseline(state.activeKit, state.customKits);
     const nextBaseline = resolveKitBaseline({ type, id }, state.customKits);
-    if (isKitDirty(state.activeKit, state.customKits, state.palette, state.workingTrays)) {
+    // 预设套装的调整是一次性操作，切换直接生效；仅自定义套装有未保存修改时确认
+    if (curBaseline.isCustom && isKitDirty(state.activeKit, state.customKits, state.palette, state.workingTrays)) {
       renderKitSelect(); // 暂保持当前选项，确认后再切换
       openKitDialog({
         title: '切换套装',
@@ -934,7 +937,6 @@ function bind() {
       }, { danger: true });
     } else {
       addMenuItem('另存为新套装…', doSaveAs, { disabled: !canSaveAs });
-      if (dirty) addMenuItem('还原预设', () => applyKit('preset', baseline.ref.id));
     }
 
     saveMenu.appendChild(el('div', 'dock-menu-sep'));
