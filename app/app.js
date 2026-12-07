@@ -156,15 +156,8 @@ function addExactSearch() {
 function groupTop(head, lib) {
   return lib.scrollTop + head.getBoundingClientRect().top - lib.getBoundingClientRect().top;
 }
-function fitLastGroup() {
-  const lib = $('#library');
-  lib.style.removeProperty('padding-bottom');
-  const last = [...lib.querySelectorAll('.group-head')].at(-1);
-  if (!last) return;
-  const style = getComputedStyle(lib);
-  const target = groupTop(last, lib);
-  const shortage = target - (lib.scrollHeight - lib.clientHeight);
-  if (shortage > 0) lib.style.paddingBottom = `${parseFloat(style.paddingBottom) + shortage + 1}px`;
+function maxScrollTop(lib) {
+  return lib.scrollHeight - lib.clientHeight;
 }
 function updateRail() {
   const lib = $('#library');
@@ -175,6 +168,8 @@ function updateRail() {
   for (const head of heads) {
     if (groupTop(head, lib) <= top) current = head;
   }
+  // 最后一组内容不足一屏时标题吸不了顶，滚动到底就直接判定为当前组
+  if (maxScrollTop(lib) > 0 && maxScrollTop(lib) - lib.scrollTop <= 2) current = heads.at(-1);
   const activeTop = groupTop(current, lib);
   const activeIds = new Set(heads.filter(h => Math.abs(groupTop(h, lib) - activeTop) <= 4).map(h => h.id));
   for (const button of $('#rail').querySelectorAll('button')) {
@@ -320,7 +315,7 @@ function renderLibrary({ scrollToHit = false } = {}) {
     rb.title = '跳到 ' + key;
     rb.dataset.group = headId;
     rb.addEventListener('click', () => {
-      lib.scrollTo({ top: groupTop(head, lib), behavior: 'smooth' });
+      lib.scrollTo({ top: Math.min(groupTop(head, lib), maxScrollTop(lib)), behavior: 'smooth' });
     });
     rail.appendChild(rb);
     return updateSelBtn;
@@ -380,7 +375,6 @@ function renderLibrary({ scrollToHit = false } = {}) {
   lib.appendChild(frag);
   lib.appendChild(attribution);
   rail.classList.toggle('hidden', (state.view !== 'lib' && state.view !== 'tray') || groupCount <= 1);
-  fitLastGroup();
   updateRail();
   const firstHit = lib.querySelector('.tile.search-hit');
   lib.classList.toggle('is-searching', Boolean(firstHit));
@@ -811,7 +805,7 @@ function bind() {
     }
   });
   $('#library').addEventListener('scroll', updateRail, { passive: true });
-  window.addEventListener('resize', () => { fitLastGroup(); updateRail(); });
+  window.addEventListener('resize', updateRail);
 
   // 底部 Dock 统一保存 / 导出上拉菜单
   const saveControl = $('#save-control');
