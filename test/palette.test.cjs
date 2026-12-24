@@ -312,7 +312,7 @@ test('调色板色阶聚类按色相分组且行内按感知明度暗到亮排�
   const ramps = buildRamps([h1, c3, h7, c8, '#INVALID']);
   const byName = new Map(ramps.map(r => [r.name, r.hexes]));
   assert.ok(byName.has('中性'), '应包含中性色组');
-  assert.ok(byName.has('蓝青'), '应包含蓝青色组');
+  assert.ok(byName.has('蓝'), '应包含蓝色组');
   for (const ramp of ramps) {
     for (let i = 1; i < ramp.hexes.length; i++) {
       assert.ok(labOf(ramp.hexes[i - 1])[0] <= labOf(ramp.hexes[i])[0], `${ramp.name} 应按明度暗→亮排列`);
@@ -342,8 +342,20 @@ test('套装内换豆与补色阶严格限定在当前套装作用域内', () =>
   const target = kit24.colors[0];
   const alts = findAlts(target, scope24, new Set([target]), 6);
   assert.equal(alts.nearest.length, 6);
-  for (const item of [...alts.nearest, ...alts.darker, ...alts.lighter]) {
+  for (const item of [...alts.nearest, ...alts.darker, ...alts.lighter, ...alts.complementary]) {
     assert.equal(scope24.has(item.hex), true, `候选 ${item.hex} 不得超出当前套装作用域`);
     assert.notEqual(item.hex, target, '候选不得包含自身');
   }
+});
+test('相近色按连通分量聚成互斥色组且组内按明度暗到亮排序', () => {
+  const resolve = run('resolveCode');
+  const findGroups = run('findSimilarGroups');
+  const g18 = resolve('MARD', 'G18').hex;
+  const h13 = resolve('MARD', 'H13').hex;
+  const a23 = resolve('MARD', 'A23').hex;
+  const h7 = resolve('MARD', 'H7').hex;
+  const res = findGroups([g18, h13, a23, h7], 12);
+  assert.equal(res.groups.length, 1, '相连的近色应合并为同一色组而非重复出现');
+  assert.equal(res.groups[0].length, 3);
+  assert.equal(res.groupOf.has(h7), false);
 });

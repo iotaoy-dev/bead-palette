@@ -603,19 +603,21 @@ function deltaE76(labA, labB) {
   return Math.sqrt(dL * dL + da * da + db * db);
 }
 
-const RAMP_ORDER = ['红粉', '橙棕', '黄', '绿', '蓝青', '紫', '中性'];
+const RAMP_ORDER = ['红', '粉', '橙', '棕肤', '黄', '绿', '青', '蓝', '紫', '中性'];
 
 function rampFamilyOf(hex) {
   const [h, s] = hexToHsl(hex);
-  const [, a, b] = labOf(hex);
+  const [L, a, b] = labOf(hex);
   const chroma = Math.sqrt(a * a + b * b);
   if (chroma < 10 || s < 0.12) return '中性';
-  if (h < 20 || h >= 335) return '红粉';
-  if (h < 50) return '橙棕';
-  if (h < 82) return '黄';
-  if (h < 168) return '绿';
-  if (h < 258) return '蓝青';
-  return '紫';
+  if (h < 18 || h >= 345) return L >= 68 ? '粉' : '红';
+  if (h < 50) return (chroma < 42 || L < 58) ? '棕肤' : '橙';
+  if (h < 78) return '黄';
+  if (h < 162) return '绿';
+  if (h < 205) return '青';
+  if (h < 258) return '蓝';
+  if (h < 318) return '紫';
+  return '粉';
 }
 
 function buildColorRamps(hexes) {
@@ -656,14 +658,52 @@ function findSimilarPairs(hexes, threshold = 10) {
   return { pairs, flagged };
 }
 
+function findSimilarGroups(hexes, threshold = 10) {
+  const { pairs, flagged } = findSimilarPairs(hexes, threshold);
+  const adj = new Map();
+  for (const { a, b } of pairs) {
+    if (!adj.has(a)) adj.set(a, new Set());
+    if (!adj.has(b)) adj.set(b, new Set());
+    adj.get(a).add(b);
+    adj.get(b).add(a);
+  }
+  const visited = new Set();
+  const groups = [];
+  const groupOf = new Map();
+  for (const start of adj.keys()) {
+    if (visited.has(start)) continue;
+    const comp = [];
+    const stack = [start];
+    visited.add(start);
+    while (stack.length) {
+      const cur = stack.pop();
+      comp.push(cur);
+      for (const nxt of adj.get(cur) || []) {
+        if (!visited.has(nxt)) {
+          visited.add(nxt);
+          stack.push(nxt);
+        }
+      }
+    }
+    comp.sort((a, b) => labOf(a)[0] - labOf(b)[0]);
+    const idx = groups.length;
+    groups.push(comp);
+    for (const h of comp) groupOf.set(h, idx);
+  }
+  groups.sort((g1, g2) => g2.length - g1.length || labOf(g1[0])[0] - labOf(g2[0])[0]);
+  groupOf.clear();
+  groups.forEach((comp, idx) => { for (const h of comp) groupOf.set(h, idx); });
+  return { groups, groupOf, pairs, flagged };
+}
+
 function hueDiff(h1, h2) {
   const d = Math.abs(h1 - h2) % 360;
   return d > 180 ? 360 - d : d;
 }
 
-// 严格限定在 scopeHexes（null 表示全库 291 色）内查找相近替代色与同色系暗/亮阶梯候选
-function findKitAlternatives(targetHex, scopeHexes, selectedSet = new Set(), limit = 6) {
-  if (!HEX_MAP.has(targetHex)) return { nearest: [], darker: [], lighter: [] };
+// 严格限定在 scopeHexes（null 表示全库 291 色）内查找：相近替换、明暗延伸、互补搭配
+function findKitAlternatives(targetHex, scopeHexes, selectedSet = new Set(), limit = 5) {
+  if (!HEX_MAP.has(targetHex)) return { nearest: [], darker: [], lighter: [], complementary: [] };
   const targetLab = labOf(targetHex);
   const [targetH, targetS] = hexToHsl(targetHex);
   const targetNeutral = targetS < 0.12 || Math.hypot(targetLab[1], targetLab[2]) < 10;
@@ -673,31 +713,51 @@ function findKitAlternatives(targetHex, scopeHexes, selectedSet = new Set(), lim
 
   const scored = pool.map(hex => {
     const lab = labOf(hex);
+    const [h, s] = hexToHsl(hex);
+    const chroma = Math.hypot(lab[1], lab[2]);
     const de = deltaE76(targetLab, lab);
-    return { hex, deltaE: Math.round(de * 10) / 10, dL: lab[0] - targetLab[0], inPalette: selectedSet.has(hex) };
+    return {
+      hex,
+      h,
+      s,
+      chroma,
+      neutral: s < 0.12 || chroma < 10,
+      deltaE: Math.round(de * 10) / 10,
+      dL: lab[0] - targetLab[0],
+      inPalette: selectedSet.has(hex),
+    };
   });
   scored.sort((a, b) => a.deltaE - b.deltaE);
 
-  const sameHue = scored.filter(item => {
-    const [h, s] = hexToHsl(item.hex);
-    const lab = labOf(item.hex);
-    const neutral = s < 0.12 || Math.hypot(lab[1], lab[2]) < 10;
-    if (targetNeutral) return neutral;
-    return !neutral && hueDiff(targetH, h) <= 38;
-  });
+  const sameHue = scored.filter(item => (
+    targetNeutral ? item.neutral : (!item.neutral && hueDiff(targetH, item.h) <= 38)
+  ));
 
   const darker = sameHue
-    .filter(item => item.dL <= -5 && item.dL >= -35)
+    .filter(item => item.dL <= -5 && item.dL >= -38)
     .sort((a, b) => Math.abs(a.dL + 14) - Math.abs(b.dL + 14) || a.deltaE - b.deltaE)
     .slice(0, 3);
   const lighter = sameHue
-    .filter(item => item.dL >= 5 && item.dL <= 35)
+    .filter(item => item.dL >= 5 && item.dL <= 38)
     .sort((a, b) => Math.abs(a.dL - 14) - Math.abs(b.dL - 14) || a.deltaE - b.deltaE)
     .slice(0, 3);
+
+  let complementary = [];
+  if (!targetNeutral) {
+    const compH = (targetH + 180) % 360;
+    complementary = scored
+      .filter(item => !item.neutral && hueDiff(compH, item.h) <= 32)
+      .sort((a, b) => (
+        (hueDiff(compH, a.h) * 1.4 + Math.abs(a.dL) * 0.45) -
+        (hueDiff(compH, b.h) * 1.4 + Math.abs(b.dL) * 0.45)
+      ))
+      .slice(0, 5);
+  }
 
   return {
     nearest: scored.slice(0, limit),
     darker,
     lighter,
+    complementary,
   };
 }
