@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>拼豆色板工坊</title>
 <link rel="icon" type="image/svg+xml" href="favicon.svg">
-<link rel="stylesheet" href="style.css?v=44">
+<link rel="stylesheet" href="style.css?v=45">
 </head>
 <body>
 
@@ -54,10 +54,28 @@
     <div id="no-hit-hint" class="no-hit-hint hidden" role="status"></div>
     <div id="rail" class="rail" aria-label="系列索引"></div>
   </section>
+  <aside id="studio-drawer" class="studio-drawer hidden" aria-label="调色板辅助筛选">
+    <div class="studio-head">
+      <div class="studio-title-wrap">
+        <h2 class="studio-title">调色板</h2>
+        <span id="studio-meta" class="studio-meta">0 色</span>
+      </div>
+      <div class="studio-modes" role="group" aria-label="调色板呈现方式">
+        <button type="button" class="studio-mode-btn on" data-studio-view="ramps" aria-pressed="true">色阶</button>
+        <button type="button" class="studio-mode-btn" data-studio-view="columns" aria-pressed="false">色柱</button>
+        <button type="button" class="studio-mode-btn" data-studio-view="map" aria-pressed="false">2D</button>
+      </div>
+      <button id="studio-close" class="icon-btn" type="button" aria-label="关闭调色板" title="关闭调色板">✕</button>
+    </div>
+    <div id="studio-similar-bar" class="studio-similar-bar hidden"></div>
+    <div id="studio-body" class="studio-body"></div>
+    <div id="studio-inspector" class="studio-inspector hidden"></div>
+  </aside>
 </main>
 
 <div class="dock" role="toolbar" aria-label="色板操作">
   <button id="only-sel" class="toggle" aria-pressed="false" title="只显示已加入色板的颜色">只看已选</button>
+  <button id="open-studio" class="toggle" aria-pressed="false" title="打开调色板：按色阶预览配色、筛冗余、复制色值">调色板</button>
   <button id="select-all" class="ghost" title="选中当前套装中的所有颜色">全选</button>
   <button id="deselect-all" class="ghost" title="移出当前已选颜色" disabled>全不选</button>
   <button id="open-import" class="ghost" title="拍照 → AI 识别 → 粘贴">
@@ -140,8 +158,8 @@
 
 <script src="data.js?v=25"></script>
 <script src="vendor/exceljs.min.js"></script>
-<script src="palette.js?v=6"></script>
+<script src="palette.js?v=7"></script>
 <script src="palette-export.js?v=3"></script>
-<script src="app.js?v=40"></script>
+<script src="app.js?v=41"></script>
 </body>
 </html>

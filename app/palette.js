@@ -575,3 +575,129 @@ function parseGpl(text, brand) {
   if (!found.length) throw new Error('GPL 文件中没有颜色');
   return found;
 }
+// ── 调色板分析（CIELAB 感知色差、色阶聚类、冗余检测、套装内替换） ──
+function hexToLab(hex) {
+  const r = parseInt(hex.slice(1, 3), 16) / 255;
+  const g = parseInt(hex.slice(3, 5), 16) / 255;
+  const b = parseInt(hex.slice(5, 7), 16) / 255;
+  const lin = c => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+  const rl = lin(r), gl = lin(g), bl = lin(b);
+  const x = (rl * 0.4124564 + gl * 0.3575761 + bl * 0.1804375) / 0.95047;
+  const y = (rl * 0.2126729 + gl * 0.7151522 + bl * 0.0721750) / 1.00000;
+  const z = (rl * 0.0193339 + gl * 0.1191920 + bl * 0.9503041) / 1.08883;
+  const f = t => (t > 0.008856 ? Math.cbrt(t) : 7.787 * t + 16 / 116);
+  const fx = f(x), fy = f(y), fz = f(z);
+  return [116 * fy - 16, 500 * (fx - fy), 200 * (fy - fz)];
+}
+
+const LAB_MAP = new Map(BEAD_DATA.map(color => [color.hex, hexToLab(color.hex)]));
+
+function labOf(hex) {
+  return LAB_MAP.get(hex) || hexToLab(hex);
+}
+
+function deltaE76(labA, labB) {
+  const dL = labA[0] - labB[0];
+  const da = labA[1] - labB[1];
+  const db = labA[2] - labB[2];
+  return Math.sqrt(dL * dL + da * da + db * db);
+}
+
+const RAMP_ORDER = ['红粉', '橙棕', '黄', '绿', '蓝青', '紫', '中性'];
+
+function rampFamilyOf(hex) {
+  const [h, s] = hexToHsl(hex);
+  const [, a, b] = labOf(hex);
+  const chroma = Math.sqrt(a * a + b * b);
+  if (chroma < 10 || s < 0.12) return '中性';
+  if (h < 20 || h >= 335) return '红粉';
+  if (h < 50) return '橙棕';
+  if (h < 82) return '黄';
+  if (h < 168) return '绿';
+  if (h < 258) return '蓝青';
+  return '紫';
+}
+
+function buildColorRamps(hexes) {
+  const groups = new Map();
+  for (const hex of hexes) {
+    if (!HEX_MAP.has(hex)) continue;
+    const fam = rampFamilyOf(hex);
+    if (!groups.has(fam)) groups.set(fam, []);
+    groups.get(fam).push(hex);
+  }
+  const ramps = [];
+  for (const fam of RAMP_ORDER) {
+    const list = groups.get(fam);
+    if (!list || !list.length) continue;
+    // 行内按感知明度 L* 从暗到亮排列
+    list.sort((a, b) => labOf(a)[0] - labOf(b)[0]);
+    ramps.push({ name: fam, hexes: list });
+  }
+  return ramps;
+}
+
+function findSimilarPairs(hexes, threshold = 10) {
+  const list = [...new Set([...hexes].filter(h => HEX_MAP.has(h)))];
+  const pairs = [];
+  const flagged = new Set();
+  for (let i = 0; i < list.length; i++) {
+    const la = labOf(list[i]);
+    for (let j = i + 1; j < list.length; j++) {
+      const de = deltaE76(la, labOf(list[j]));
+      if (de <= threshold) {
+        pairs.push({ a: list[i], b: list[j], deltaE: Math.round(de * 10) / 10 });
+        flagged.add(list[i]);
+        flagged.add(list[j]);
+      }
+    }
+  }
+  pairs.sort((p1, p2) => p1.deltaE - p2.deltaE);
+  return { pairs, flagged };
+}
+
+function hueDiff(h1, h2) {
+  const d = Math.abs(h1 - h2) % 360;
+  return d > 180 ? 360 - d : d;
+}
+
+// 严格限定在 scopeHexes（null 表示全库 291 色）内查找相近替代色与同色系暗/亮阶梯候选
+function findKitAlternatives(targetHex, scopeHexes, selectedSet = new Set(), limit = 6) {
+  if (!HEX_MAP.has(targetHex)) return { nearest: [], darker: [], lighter: [] };
+  const targetLab = labOf(targetHex);
+  const [targetH, targetS] = hexToHsl(targetHex);
+  const targetNeutral = targetS < 0.12 || Math.hypot(targetLab[1], targetLab[2]) < 10;
+  const pool = scopeHexes
+    ? [...scopeHexes].filter(h => h !== targetHex && HEX_MAP.has(h))
+    : BEAD_DATA.map(c => c.hex).filter(h => h !== targetHex);
+
+  const scored = pool.map(hex => {
+    const lab = labOf(hex);
+    const de = deltaE76(targetLab, lab);
+    return { hex, deltaE: Math.round(de * 10) / 10, dL: lab[0] - targetLab[0], inPalette: selectedSet.has(hex) };
+  });
+  scored.sort((a, b) => a.deltaE - b.deltaE);
+
+  const sameHue = scored.filter(item => {
+    const [h, s] = hexToHsl(item.hex);
+    const lab = labOf(item.hex);
+    const neutral = s < 0.12 || Math.hypot(lab[1], lab[2]) < 10;
+    if (targetNeutral) return neutral;
+    return !neutral && hueDiff(targetH, h) <= 38;
+  });
+
+  const darker = sameHue
+    .filter(item => item.dL <= -5 && item.dL >= -35)
+    .sort((a, b) => Math.abs(a.dL + 14) - Math.abs(b.dL + 14) || a.deltaE - b.deltaE)
+    .slice(0, 3);
+  const lighter = sameHue
+    .filter(item => item.dL >= 5 && item.dL <= 35)
+    .sort((a, b) => Math.abs(a.dL - 14) - Math.abs(b.dL - 14) || a.deltaE - b.deltaE)
+    .slice(0, 3);
+
+  return {
+    nearest: scored.slice(0, limit),
+    darker,
+    lighter,
+  };
+}

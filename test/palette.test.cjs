@@ -301,3 +301,49 @@ test('套装作用域隔离与初始状态：预设套装初始为空选且限�
   const scopeMini = getScope({ type: 'custom', id: 'c-mini' }, customNoTray, new Set([a1, b3]), []);
   assert.equal(scopeMini.size, 2);
 });
+test('调色板色阶聚类按色相分组且行内按感知明度暗到亮排序', () => {
+  const resolve = run('resolveCode');
+  const buildRamps = run('buildColorRamps');
+  const labOf = run('labOf');
+  const h1 = resolve('MARD', 'H1').hex;
+  const h7 = resolve('MARD', 'H7').hex;
+  const c3 = resolve('MARD', 'C3').hex;
+  const c8 = resolve('MARD', 'C8').hex;
+  const ramps = buildRamps([h1, c3, h7, c8, '#INVALID']);
+  const byName = new Map(ramps.map(r => [r.name, r.hexes]));
+  assert.ok(byName.has('中性'), '应包含中性色组');
+  assert.ok(byName.has('蓝青'), '应包含蓝青色组');
+  for (const ramp of ramps) {
+    for (let i = 1; i < ramp.hexes.length; i++) {
+      assert.ok(labOf(ramp.hexes[i - 1])[0] <= labOf(ramp.hexes[i])[0], `${ramp.name} 应按明度暗→亮排列`);
+    }
+  }
+});
+
+test('相近冗余色检测能找出低色差色对并标记受影响色号', () => {
+  const resolve = run('resolveCode');
+  const findSimilar = run('findSimilarPairs');
+  const a1 = resolve('MARD', 'A1').hex;
+  const a2 = resolve('MARD', 'A2').hex;
+  const h7 = resolve('MARD', 'H7').hex;
+  const res = findSimilar([a1, a2, h7], 15);
+  assert.ok(res.pairs.length >= 1, 'A1 与 A2 应被识别为相近色对');
+  assert.equal(res.flagged.has(a1), true);
+  assert.equal(res.flagged.has(a2), true);
+  assert.equal(res.flagged.has(h7), false);
+});
+
+test('套装内换豆与补色阶严格限定在当前套装作用域内', () => {
+  const resolve = run('resolveCode');
+  const findAlts = run('findKitAlternatives');
+  const presets = run('PRESET_KITS_LIST');
+  const kit24 = presets.find(k => k.id === 'mard-24');
+  const scope24 = new Set(kit24.colors);
+  const target = kit24.colors[0];
+  const alts = findAlts(target, scope24, new Set([target]), 6);
+  assert.equal(alts.nearest.length, 6);
+  for (const item of [...alts.nearest, ...alts.darker, ...alts.lighter]) {
+    assert.equal(scope24.has(item.hex), true, `候选 ${item.hex} 不得超出当前套装作用域`);
+    assert.notEqual(item.hex, target, '候选不得包含自身');
+  }
+});

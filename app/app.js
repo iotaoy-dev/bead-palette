@@ -9,6 +9,11 @@ const state = {
   view: 'lib',
   onlySel: false,
   search: '',
+  studioOpen: false,
+  studioView: 'ramps',
+  studioFocusHex: null,
+  studioMuted: new Set(),
+  studioSimilarOpen: false,
 };
 
 function saveItem(key, value) {
@@ -202,6 +207,7 @@ function renderLibrary({ scrollToHit = false } = {}) {
     lib.appendChild(attribution);
     $('#no-hit-hint')?.classList.add('hidden');
     rail.classList.add('hidden');
+    renderStudio();
     return;
   }
 
@@ -396,6 +402,7 @@ function renderLibrary({ scrollToHit = false } = {}) {
     void firstHit.offsetWidth;
     firstHit.classList.add('hit-pulse');
   }
+  renderStudio();
 }
 
 // ── 顶栏计数 ──
@@ -648,6 +655,432 @@ function applyImportMode(mode) {
 }
 
 // ── 事件绑定 ──
+// ── 调色板辅助筛选侧栏 ──
+function swatchInk(hex) {
+  const r = parseInt(hex.slice(1, 3), 16);
+  const g = parseInt(hex.slice(3, 5), 16);
+  const b = parseInt(hex.slice(5, 7), 16);
+  return (0.299 * r + 0.587 * g + 0.114 * b) / 255 > 0.52 ? '#141414' : '#f7f7f7';
+}
+
+async function copyHexForDraw(hex) {
+  const color = HEX_MAP.get(hex);
+  const code = color ? codeOf(color) : '';
+  const suffix = code && code !== '—' ? `（${state.brand} ${code}）` : '';
+  try {
+    await navigator.clipboard.writeText(hex);
+    toast(`已复制 ${hex}${suffix}`);
+  } catch {
+    // file:// 或剪贴板受限时回退到临时 textarea 复制
+    const ta = document.createElement('textarea');
+    ta.value = hex;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    try {
+      document.execCommand('copy');
+      toast(`已复制 ${hex}${suffix}`);
+    } catch {
+      toast(`请手动复制：${hex}${suffix}`);
+    }
+    ta.remove();
+  }
+}
+
+function replacePaletteColor(oldHex, newHex) {
+  if (!HEX_MAP.has(newHex) || oldHex === newHex) return;
+  const hadOld = state.palette.has(oldHex);
+  const hadNew = state.palette.has(newHex);
+  if (hadOld) state.palette.delete(oldHex);
+  state.palette.add(newHex);
+  state.studioMuted.delete(oldHex);
+  state.studioFocusHex = newHex;
+  saveItem('beadpal.palette', JSON.stringify([...state.palette]));
+  syncKitStatus();
+  updateCount();
+  renderLibrary();
+  const cOld = HEX_MAP.get(oldHex), cNew = HEX_MAP.get(newHex);
+  toast(hadNew
+    ? `已合并为 ${codeOf(cNew)}（移除 ${codeOf(cOld)}）`
+    : `已将 ${codeOf(cOld)} 替换为 ${codeOf(cNew)}`);
+}
+
+function renderStudio() {
+  const drawer = $('#studio-drawer');
+  if (!drawer || !state.studioOpen) return;
+
+  // 清理已移出 palette 的暂隐项与焦点
+  for (const hex of [...state.studioMuted]) {
+    if (!state.palette.has(hex)) state.studioMuted.delete(hex);
+  }
+  if (state.studioFocusHex && !state.palette.has(state.studioFocusHex)) {
+    state.studioFocusHex = null;
+  }
+
+  const total = state.palette.size;
+  const mutedCount = state.studioMuted.size;
+  const visibleHexes = [...state.palette].filter(h => !state.studioMuted.has(h));
+  const trayLookup = buildTrayLookup(state.workingTrays);
+
+  const metaEl = $('#studio-meta');
+  if (metaEl) {
+    metaEl.textContent = mutedCount ? `${visibleHexes.length}/${total} 色（暂隐 ${mutedCount}）` : `${total} 色`;
+  }
+
+  for (const btn of (document.querySelectorAll?.('.studio-mode-btn') || [])) {
+    const active = btn.dataset.studioView === state.studioView;
+    btn.classList.toggle('on', active);
+    btn.setAttribute('aria-pressed', String(active));
+  }
+
+  const simBar = $('#studio-similar-bar');
+  const body = $('#studio-body');
+  const inspector = $('#studio-inspector');
+
+  if (!total) {
+    simBar.classList.add('hidden');
+    inspector.classList.add('hidden');
+    body.innerHTML = '<div class="studio-empty">在左侧色库点选颜色，或用底部「导入」批量加入后，<br>这里会按色阶紧贴呈现配色，帮你筛掉相近冗余色并一键复制色值给 Aseprite。</div>';
+    return;
+  }
+
+  const { pairs, flagged } = findSimilarPairs(visibleHexes, 10);
+  if (pairs.length) {
+    simBar.classList.remove('hidden');
+    simBar.innerHTML = '';
+    const sum = el('div', 'studio-similar-summary');
+    const sumText = el('span', '', `发现 ${pairs.length} 组视觉接近的色对（ΔE ≤ 10）`);
+    const toggleBtn = el('button', 'studio-similar-toggle', state.studioSimilarOpen ? '收起对比' : '展开对比');
+    toggleBtn.type = 'button';
+    const onToggle = () => {
+      state.studioSimilarOpen = !state.studioSimilarOpen;
+      renderStudio();
+    };
+    sumText.addEventListener('click', onToggle);
+    toggleBtn.addEventListener('click', onToggle);
+    sum.append(sumText, toggleBtn);
+    simBar.appendChild(sum);
+
+    if (state.studioSimilarOpen) {
+      const list = el('div', 'studio-similar-list');
+      for (const pair of pairs.slice(0, 12)) {
+        const ca = HEX_MAP.get(pair.a), cb = HEX_MAP.get(pair.b);
+        const row = el('div', 'studio-sim-row');
+        const box = el('div', 'studio-sim-pair');
+        const ha = el('button', 'studio-sim-half', esc(codeOf(ca)));
+        ha.type = 'button';
+        ha.style.background = pair.a;
+        ha.style.color = swatchInk(pair.a);
+        ha.title = `点击复制 ${pair.a} 并查看微调`;
+        ha.addEventListener('click', () => { state.studioFocusHex = pair.a; copyHexForDraw(pair.a); renderStudio(); });
+        const hb = el('button', 'studio-sim-half', esc(codeOf(cb)));
+        hb.type = 'button';
+        hb.style.background = pair.b;
+        hb.style.color = swatchInk(pair.b);
+        hb.title = `点击复制 ${pair.b} 并查看微调`;
+        hb.addEventListener('click', () => { state.studioFocusHex = pair.b; copyHexForDraw(pair.b); renderStudio(); });
+        box.append(ha, hb);
+
+        const de = el('span', 'studio-sim-de', `ΔE ${pair.deltaE}`);
+        const dropA = el('button', 'studio-sim-drop', `删 ${codeOf(ca)}`);
+        dropA.type = 'button';
+        dropA.addEventListener('click', () => {
+          updatePalette([pair.a], false);
+          updateCount();
+          renderLibrary();
+          toast(`已移出 ${codeOf(ca)}`);
+        });
+        const dropB = el('button', 'studio-sim-drop', `删 ${codeOf(cb)}`);
+        dropB.type = 'button';
+        dropB.addEventListener('click', () => {
+          updatePalette([pair.b], false);
+          updateCount();
+          renderLibrary();
+          toast(`已移出 ${codeOf(cb)}`);
+        });
+        row.append(box, de, dropA, dropB);
+        list.appendChild(row);
+      }
+      simBar.appendChild(list);
+    }
+  } else {
+    simBar.classList.add('hidden');
+    state.studioSimilarOpen = false;
+  }
+
+  body.innerHTML = '';
+  const hint = el('div', 'studio-hint');
+  hint.appendChild(el('span', '', '单击色块复制 #HEX（给绘图软件）并在下方微调'));
+  if (mutedCount) {
+    const restoreBtn = el('button', 'studio-restore-btn', `恢复全部暂隐 (${mutedCount})`);
+    restoreBtn.type = 'button';
+    restoreBtn.addEventListener('click', () => {
+      state.studioMuted.clear();
+      renderStudio();
+    });
+    hint.appendChild(restoreBtn);
+  }
+  body.appendChild(hint);
+
+  const onSelectSwatch = hex => {
+    state.studioFocusHex = hex;
+    copyHexForDraw(hex);
+    renderStudio();
+  };
+
+  if (!visibleHexes.length) {
+    body.appendChild(el('div', 'studio-empty', '当前所有已选颜色均处于暂隐状态，点击上方「恢复全部暂隐」可还原。'));
+  } else if (state.studioView === 'ramps') {
+    const rampsWrap = el('div', 'studio-ramps');
+    for (const ramp of buildColorRamps(visibleHexes)) {
+      const row = el('div', 'studio-ramp-row');
+      const head = el('div', 'studio-ramp-head');
+      head.append(el('span', '', esc(ramp.name)), el('span', '', `${ramp.hexes.length} 色 · 暗 → 亮`));
+      const strip = el('div', 'studio-ramp-strip');
+      for (const hex of ramp.hexes) {
+        const c = HEX_MAP.get(hex);
+        const code = codeOf(c);
+        const trayInfo = trayLookup.get(hex);
+        const sw = el('button', 'studio-swatch' + (state.studioFocusHex === hex ? ' is-focused' : ''));
+        sw.type = 'button';
+        sw.style.background = hex;
+        sw.style.color = swatchInk(hex);
+        sw.title = `${state.brand} ${code}${trayInfo ? ` · ${trayInfo.tray.name}` : ''} · ${hex}\n单击复制 #HEX 并微调`;
+        sw.innerHTML = `<span class="studio-swatch-code">${esc(code)}</span>` +
+          (trayInfo ? `<span class="studio-swatch-tray">${esc(trayInfo.badge)}</span>` : '') +
+          (flagged.has(hex) ? '<span class="studio-dup-dot" title="存在相近冗余色"></span>' : '');
+        sw.addEventListener('click', () => onSelectSwatch(hex));
+        strip.appendChild(sw);
+      }
+      row.append(head, strip);
+      rampsWrap.appendChild(row);
+    }
+    body.appendChild(rampsWrap);
+  } else if (state.studioView === 'columns') {
+    const colsWrap = el('div', 'studio-cols');
+    const sorted = [...visibleHexes].sort((a, b) => {
+      const [h1, s1, l1] = hexToHsl(a), [h2, s2, l2] = hexToHsl(b);
+      return (s1 < 0.12 ? h1 + 9999 : h1) - (s2 < 0.12 ? h2 + 9999 : h2) || l1 - l2;
+    });
+    for (const hex of sorted) {
+      const c = HEX_MAP.get(hex);
+      const code = codeOf(c);
+      const trayInfo = trayLookup.get(hex);
+      const bar = el('button', 'studio-col-bar' + (state.studioFocusHex === hex ? ' is-focused' : ''));
+      bar.type = 'button';
+      bar.style.background = hex;
+      bar.style.color = swatchInk(hex);
+      bar.title = `${state.brand} ${code}${trayInfo ? ` · ${trayInfo.tray.name}` : ''} · ${hex}\n单击复制 #HEX 并微调`;
+      bar.innerHTML = `<span class="studio-col-code">${esc(code)}</span>` +
+        (flagged.has(hex) ? '<span class="studio-dup-dot" title="存在相近冗余色"></span>' : '');
+      bar.addEventListener('click', () => onSelectSwatch(hex));
+      colsWrap.appendChild(bar);
+    }
+    body.appendChild(colsWrap);
+  } else {
+    // 2D 色相 × 感知明度分布图
+    const mapBox = el('div', 'studio-map-box');
+    const svgNS = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(svgNS, 'svg');
+    svg.setAttribute('viewBox', '0 0 380 230');
+    svg.setAttribute('class', 'studio-map-svg');
+    const padL = 34, padR = 16, padT = 18, padB = 28;
+    const plotW = 380 - padL - padR;
+    const plotH = 230 - padT - padB;
+
+    const addLine = (x1, y1, x2, y2, dash) => {
+      const ln = document.createElementNS(svgNS, 'line');
+      ln.setAttribute('x1', String(x1)); ln.setAttribute('y1', String(y1));
+      ln.setAttribute('x2', String(x2)); ln.setAttribute('y2', String(y2));
+      ln.setAttribute('stroke', dash ? '#2c2f37' : '#50535e');
+      ln.setAttribute('stroke-width', dash ? '1' : '1.2');
+      if (dash) ln.setAttribute('stroke-dasharray', '3 4');
+      svg.appendChild(ln);
+    };
+    [25, 50, 75].forEach(lv => {
+      const y = padT + plotH * (1 - lv / 100);
+      addLine(padL, y, padL + plotW, y, true);
+    });
+    addLine(padL, padT, padL, padT + plotH, false);
+    addLine(padL, padT + plotH, padL + plotW, padT + plotH, false);
+
+    const addTxt = (x, y, txt, anchor = 'middle') => {
+      const t = document.createElementNS(svgNS, 'text');
+      t.setAttribute('x', String(x)); t.setAttribute('y', String(y));
+      t.setAttribute('text-anchor', anchor);
+      t.setAttribute('font-size', '10.5');
+      t.setAttribute('fill', '#9a97a0');
+      t.textContent = txt;
+      svg.appendChild(t);
+    };
+    addTxt(padL - 6, padT + 6, '亮', 'end');
+    addTxt(padL - 6, padT + plotH, '暗', 'end');
+    addTxt(padL + 8, padT + plotH + 18, '红/橙', 'start');
+    addTxt(padL + plotW * 0.34, padT + plotH + 18, '绿', 'middle');
+    addTxt(padL + plotW * 0.62, padT + plotH + 18, '蓝/紫', 'middle');
+    addTxt(padL + plotW - 4, padT + plotH + 18, '中性', 'end');
+
+    const pointOf = hex => {
+      const [h, s] = hexToHsl(hex);
+      const [L, a, b] = labOf(hex);
+      const neutral = s < 0.12 || Math.hypot(a, b) < 10;
+      const xFrac = neutral ? 0.94 : (h / 360) * 0.84 + 0.03;
+      return {
+        x: padL + xFrac * plotW,
+        y: padT + plotH * (1 - Math.min(100, Math.max(0, L)) / 100),
+      };
+    };
+
+    // 连线标示过近色对
+    for (const pair of pairs) {
+      const pa = pointOf(pair.a), pb = pointOf(pair.b);
+      const ln = document.createElementNS(svgNS, 'line');
+      ln.setAttribute('x1', String(pa.x)); ln.setAttribute('y1', String(pa.y));
+      ln.setAttribute('x2', String(pb.x)); ln.setAttribute('y2', String(pb.y));
+      ln.setAttribute('stroke', '#e8a33d');
+      ln.setAttribute('stroke-width', '1.5');
+      ln.setAttribute('stroke-dasharray', '3 2');
+      svg.appendChild(ln);
+    }
+
+    for (const hex of visibleHexes) {
+      const c = HEX_MAP.get(hex);
+      const pt = pointOf(hex);
+      const focused = state.studioFocusHex === hex;
+      const g = document.createElementNS(svgNS, 'g');
+      g.setAttribute('class', 'studio-map-dot');
+      const dot = document.createElementNS(svgNS, 'circle');
+      dot.setAttribute('cx', String(pt.x));
+      dot.setAttribute('cy', String(pt.y));
+      dot.setAttribute('r', focused ? '10' : '8.5');
+      dot.setAttribute('fill', hex);
+      dot.setAttribute('stroke', focused ? '#ffffff' : (flagged.has(hex) ? '#e8a33d' : '#16171b'));
+      dot.setAttribute('stroke-width', focused ? '2' : '1.4');
+      const title = document.createElementNS(svgNS, 'title');
+      title.textContent = `${state.brand} ${codeOf(c)} · ${hex}`;
+      g.append(dot, title);
+      g.addEventListener('click', () => onSelectSwatch(hex));
+      svg.appendChild(g);
+    }
+    mapBox.appendChild(svg);
+    body.appendChild(mapBox);
+  }
+
+  // 暂隐列表（点击单项即可恢复）
+  if (mutedCount) {
+    const mStrip = el('div', 'studio-muted-strip');
+    mStrip.appendChild(el('span', '', '已暂隐（点击恢复）：'));
+    for (const hex of state.studioMuted) {
+      const c = HEX_MAP.get(hex);
+      const pill = el('button', 'studio-muted-pill');
+      pill.type = 'button';
+      pill.innerHTML = `<span class="studio-muted-dot" style="background:${hex}"></span>${esc(codeOf(c))}`;
+      pill.addEventListener('click', () => {
+        state.studioMuted.delete(hex);
+        state.studioFocusHex = hex;
+        renderStudio();
+      });
+      mStrip.appendChild(pill);
+    }
+    body.appendChild(mStrip);
+  }
+
+  // 底部检查器（当前聚焦颜色的套装内换豆 / 补阶 / 暂隐 / 移出）
+  const focusHex = state.studioFocusHex || visibleHexes[0] || [...state.palette][0];
+  if (!focusHex || !HEX_MAP.has(focusHex)) {
+    inspector.classList.add('hidden');
+    return;
+  }
+  state.studioFocusHex = focusHex;
+  const focusColor = HEX_MAP.get(focusHex);
+  const focusCode = codeOf(focusColor);
+  const focusTray = trayLookup.get(focusHex);
+  const isMuted = state.studioMuted.has(focusHex);
+
+  inspector.classList.remove('hidden');
+  inspector.innerHTML = '';
+
+  const head = el('div', 'studio-ins-head');
+  const sw = el('div', 'studio-ins-swatch');
+  sw.style.background = focusHex;
+  const info = el('div', 'studio-ins-info');
+  info.append(
+    el('div', 'studio-ins-code', esc(`${state.brand} ${focusCode}${focusTray ? ` · ${focusTray.tray.name}` : ''}`)),
+    el('div', 'studio-ins-sub', esc(focusHex)),
+  );
+  const actions = el('div', 'studio-ins-actions');
+  const copyBtn = el('button', 'studio-mini-btn accent', '复制 #HEX');
+  copyBtn.type = 'button';
+  copyBtn.addEventListener('click', () => copyHexForDraw(focusHex));
+  const muteBtn = el('button', 'studio-mini-btn', isMuted ? '恢复显示' : '暂隐对比');
+  muteBtn.type = 'button';
+  muteBtn.addEventListener('click', () => {
+    if (state.studioMuted.has(focusHex)) state.studioMuted.delete(focusHex);
+    else state.studioMuted.add(focusHex);
+    renderStudio();
+  });
+  const rmBtn = el('button', 'studio-mini-btn danger', '移出');
+  rmBtn.type = 'button';
+  rmBtn.addEventListener('click', () => {
+    updatePalette([focusHex], false);
+    state.studioMuted.delete(focusHex);
+    state.studioFocusHex = null;
+    updateCount();
+    renderLibrary();
+    toast(`已移出 ${focusCode}`);
+  });
+  actions.append(copyBtn, muteBtn, rmBtn);
+  head.append(sw, info, actions);
+  inspector.appendChild(head);
+
+  const scope = currentScopeHexes();
+  const alts = findKitAlternatives(focusHex, scope, state.palette, 6);
+  if (alts.nearest.length) {
+    const grp = el('div', 'studio-alt-group');
+    grp.appendChild(el('div', 'studio-alt-label', '套装内相近豆色（点击原地替换）：'));
+    const row = el('div', 'studio-alt-row');
+    for (const item of alts.nearest) {
+      const c = HEX_MAP.get(item.hex);
+      const chip = el('button', 'studio-alt-chip' + (item.inPalette ? ' in-pal' : ''));
+      chip.type = 'button';
+      chip.title = `替换为 ${codeOf(c)}（${item.hex}，ΔE ${item.deltaE}）${item.inPalette ? ' · 已在色板中，点击将合并' : ''}`;
+      chip.innerHTML = `<span class="studio-alt-dot" style="background:${item.hex}"></span>${esc(codeOf(c))}`;
+      chip.addEventListener('click', () => replacePaletteColor(focusHex, item.hex));
+      row.appendChild(chip);
+    }
+    grp.appendChild(row);
+    inspector.appendChild(grp);
+  }
+
+  const rampNeighbors = [
+    ...alts.darker.slice(0, 2).map(x => ({ ...x, dir: '暗' })),
+    ...alts.lighter.slice(0, 2).map(x => ({ ...x, dir: '亮' })),
+  ].filter(x => !x.inPalette);
+  if (rampNeighbors.length) {
+    const grp = el('div', 'studio-alt-group');
+    grp.appendChild(el('div', 'studio-alt-label', '套装内补同色系阶梯（点击加入）：'));
+    const row = el('div', 'studio-alt-row');
+    for (const item of rampNeighbors) {
+      const c = HEX_MAP.get(item.hex);
+      const chip = el('button', 'studio-alt-chip');
+      chip.type = 'button';
+      chip.title = `加入更${item.dir}的 ${codeOf(c)}（${item.hex}）`;
+      chip.innerHTML = `<span class="studio-alt-dot" style="background:${item.hex}"></span>${item.dir} ${esc(codeOf(c))}`;
+      chip.addEventListener('click', () => {
+        updatePalette([item.hex], true);
+        state.studioFocusHex = item.hex;
+        updateCount();
+        renderLibrary();
+        toast(`已加入 ${codeOf(c)}`);
+      });
+      row.appendChild(chip);
+    }
+    grp.appendChild(row);
+    inspector.appendChild(grp);
+  }
+}
+
 function bind() {
   // 品牌选择（下拉，低频设置）
   const sel = $('#brand-sel');
@@ -787,6 +1220,24 @@ function bind() {
     $('#only-sel').setAttribute('aria-pressed', String(state.onlySel));
     renderLibrary();
   });
+  // 调色板辅助侧栏开关
+  const toggleStudio = (open) => {
+    state.studioOpen = typeof open === 'boolean' ? open : !state.studioOpen;
+    $('#studio-drawer').classList.toggle('hidden', !state.studioOpen);
+    $('#open-studio').classList.toggle('on', state.studioOpen);
+    $('#open-studio').setAttribute('aria-pressed', String(state.studioOpen));
+    if (state.studioOpen) renderStudio();
+  };
+  $('#open-studio').addEventListener('click', () => toggleStudio());
+  $('#studio-close').addEventListener('click', () => toggleStudio(false));
+  for (const btn of (document.querySelectorAll?.('.studio-mode-btn') || [])) {
+    btn.addEventListener('click', () => {
+      const next = btn.dataset.studioView;
+      if (!next || next === state.studioView) return;
+      state.studioView = next;
+      renderStudio();
+    });
+  }
   // 搜索：图标原地展开为输入框，失焦/Esc 收起还原
   const searchBox = $('#search');
   const searchWrap = $('#search-wrap');
