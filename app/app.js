@@ -9,6 +9,11 @@ const state = {
   view: 'lib',
   onlySel: false,
   search: '',
+  studioOpen: false,
+  studioView: 'ramps',
+  studioFocusHex: null,
+  studio3dYaw: -0.62,
+  studio3dPitch: 0.42,
 };
 
 function saveItem(key, value) {
@@ -202,6 +207,7 @@ function renderLibrary({ scrollToHit = false } = {}) {
     lib.appendChild(attribution);
     $('#no-hit-hint')?.classList.add('hidden');
     rail.classList.add('hidden');
+    renderStudio();
     return;
   }
 
@@ -396,6 +402,7 @@ function renderLibrary({ scrollToHit = false } = {}) {
     void firstHit.offsetWidth;
     firstHit.classList.add('hit-pulse');
   }
+  renderStudio();
 }
 
 // ── 顶栏计数 ──
@@ -410,6 +417,7 @@ function updateCount() {
   $('#open-save').disabled = state.palette.size === 0 && !dirty && !baseline.isCustom;
   $('#deselect-all').disabled = !state.palette.size;
   $('#select-all').disabled = allSelected;
+  renderStudio();
 }
 
 // 文件生成使用点击时的品牌、排序和已选颜色。
@@ -648,6 +656,617 @@ function applyImportMode(mode) {
 }
 
 // ── 事件绑定 ──
+// ── 调色板辅助筛选侧栏 ──
+function swatchInk(hex) {
+  const r = parseInt(hex.slice(1, 3), 16);
+  const g = parseInt(hex.slice(3, 5), 16);
+  const b = parseInt(hex.slice(5, 7), 16);
+  return (0.299 * r + 0.587 * g + 0.114 * b) / 255 > 0.52 ? '#141414' : '#f7f7f7';
+}
+
+async function copyHexForDraw(hex) {
+  const color = HEX_MAP.get(hex);
+  const code = color ? codeOf(color) : '';
+  const suffix = code && code !== '—' ? `（${state.brand} ${code}）` : '';
+  try {
+    await navigator.clipboard.writeText(hex);
+    toast(`已复制 ${hex}${suffix}`);
+  } catch {
+    const ta = document.createElement('textarea');
+    ta.value = hex;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    try {
+      document.execCommand('copy');
+      toast(`已复制 ${hex}${suffix}`);
+    } catch {
+      toast(`请手动复制：${hex}${suffix}`);
+    }
+    ta.remove();
+  }
+}
+
+function renderStudio() {
+  const drawer = $('#studio-drawer');
+  if (!drawer || !state.studioOpen) return;
+
+  if (state.studioFocusHex && !state.palette.has(state.studioFocusHex)) {
+    state.studioFocusHex = null;
+  }
+
+  const hexes = [...state.palette];
+  const total = hexes.length;
+  const trayLookup = buildTrayLookup(state.workingTrays);
+
+  const metaEl = $('#studio-meta');
+  if (metaEl) metaEl.textContent = `${total} 色`;
+
+  for (const btn of (document.querySelectorAll?.('.studio-mode-btn') || [])) {
+    const active = btn.dataset.studioView === state.studioView;
+    btn.classList.toggle('on', active);
+    btn.setAttribute('aria-pressed', String(active));
+  }
+
+  const body = $('#studio-body');
+  const inspector = $('#studio-inspector');
+
+  if (!total) {
+    inspector.classList.add('hidden');
+    body.innerHTML = '<div class="studio-empty">在左侧挑选或导入颜色后，这里会按色阶呈现配色。</div>';
+    return;
+  }
+
+  const { pairs, flagged } = findSimilarPairs(hexes, 10);
+  const ramps = buildColorRamps(hexes);
+
+  body.innerHTML = '';
+  const onSelectSwatch = hex => {
+    state.studioFocusHex = hex;
+    copyHexForDraw(hex);
+    renderStudio();
+  };
+
+  if (state.studioView === 'ramps') {
+    const rampsWrap = el('div', 'studio-ramps');
+    for (const ramp of ramps) {
+      const row = el('div', 'studio-ramp-row');
+      const head = el('div', 'studio-ramp-head');
+      head.append(el('span', '', esc(ramp.name)), el('span', '', `${ramp.hexes.length}`));
+      const strip = el('div', 'studio-ramp-strip');
+      for (const hex of ramp.hexes) {
+        const c = HEX_MAP.get(hex);
+        const code = codeOf(c);
+        const trayInfo = trayLookup.get(hex);
+        const sw = el('button', 'studio-swatch' + (state.studioFocusHex === hex ? ' is-focused' : ''));
+        sw.type = 'button';
+        sw.style.background = hex;
+        sw.style.color = swatchInk(hex);
+        sw.title = `${state.brand} ${code}${trayInfo ? ` · ${trayInfo.tray.name}` : ''} · ${hex}`;
+        sw.innerHTML = `<span class="studio-swatch-code">${esc(code)}</span>` +
+          (trayInfo ? `<span class="studio-swatch-tray">${esc(trayInfo.badge)}</span>` : '') +
+          (flagged.has(hex) ? '<span class="studio-dup-dot" title="存在相近色"></span>' : '');
+        sw.addEventListener('click', () => onSelectSwatch(hex));
+        strip.appendChild(sw);
+      }
+      row.append(head, strip);
+      rampsWrap.appendChild(row);
+    }
+    body.appendChild(rampsWrap);
+  } else if (state.studioView === 'map') {
+    const mapBox = el('div', 'studio-map-box');
+    const svgNS = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(svgNS, 'svg');
+    svg.setAttribute('viewBox', '0 0 380 230');
+    svg.setAttribute('class', 'studio-map-svg');
+    const padL = 34, padR = 16, padT = 18, padB = 28;
+    const plotW = 380 - padL - padR;
+    const plotH = 230 - padT - padB;
+
+    const addLine = (x1, y1, x2, y2, dash) => {
+      const ln = document.createElementNS(svgNS, 'line');
+      ln.setAttribute('x1', String(x1)); ln.setAttribute('y1', String(y1));
+      ln.setAttribute('x2', String(x2)); ln.setAttribute('y2', String(y2));
+      ln.setAttribute('stroke', dash ? '#2c2f37' : '#50535e');
+      ln.setAttribute('stroke-width', dash ? '1' : '1.2');
+      if (dash) ln.setAttribute('stroke-dasharray', '3 4');
+      svg.appendChild(ln);
+    };
+    [25, 50, 75].forEach(lv => {
+      const y = padT + plotH * (1 - lv / 100);
+      addLine(padL, y, padL + plotW, y, true);
+    });
+    addLine(padL, padT, padL, padT + plotH, false);
+    addLine(padL, padT + plotH, padL + plotW, padT + plotH, false);
+
+    const addTxt = (x, y, txt, anchor = 'middle') => {
+      const t = document.createElementNS(svgNS, 'text');
+      t.setAttribute('x', String(x)); t.setAttribute('y', String(y));
+      t.setAttribute('text-anchor', anchor);
+      t.setAttribute('font-size', '10.5');
+      t.setAttribute('fill', '#9a97a0');
+      t.textContent = txt;
+      svg.appendChild(t);
+    };
+    addTxt(padL - 6, padT + 6, '亮', 'end');
+    addTxt(padL - 6, padT + plotH, '暗', 'end');
+    addTxt(padL + 8, padT + plotH + 18, '红/橙', 'start');
+    addTxt(padL + plotW * 0.34, padT + plotH + 18, '绿', 'middle');
+    addTxt(padL + plotW * 0.62, padT + plotH + 18, '蓝/紫', 'middle');
+    addTxt(padL + plotW - 4, padT + plotH + 18, '中性', 'end');
+
+    const pointOf = hex => {
+      const [h, s] = hexToHsl(hex);
+      const [L, a, b] = labOf(hex);
+      const neutral = s < 0.12 || Math.hypot(a, b) < 10;
+      const xFrac = neutral ? 0.94 : (h / 360) * 0.84 + 0.03;
+      return {
+        x: padL + xFrac * plotW,
+        y: padT + plotH * (1 - Math.min(100, Math.max(0, L)) / 100),
+      };
+    };
+
+    for (const pair of pairs) {
+      const pa = pointOf(pair.a), pb = pointOf(pair.b);
+      const ln = document.createElementNS(svgNS, 'line');
+      ln.setAttribute('x1', String(pa.x)); ln.setAttribute('y1', String(pa.y));
+      ln.setAttribute('x2', String(pb.x)); ln.setAttribute('y2', String(pb.y));
+      ln.setAttribute('stroke', '#e8a33d');
+      ln.setAttribute('stroke-width', '1.5');
+      ln.setAttribute('stroke-dasharray', '3 2');
+      svg.appendChild(ln);
+    }
+
+    for (const hex of hexes) {
+      const c = HEX_MAP.get(hex);
+      const pt = pointOf(hex);
+      const focused = state.studioFocusHex === hex;
+      const g = document.createElementNS(svgNS, 'g');
+      g.setAttribute('class', 'studio-map-dot');
+      const dot = document.createElementNS(svgNS, 'circle');
+      dot.setAttribute('cx', String(pt.x));
+      dot.setAttribute('cy', String(pt.y));
+      dot.setAttribute('r', focused ? '10' : '8.5');
+      dot.setAttribute('fill', hex);
+      dot.setAttribute('stroke', focused ? '#ffffff' : (flagged.has(hex) ? '#e8a33d' : '#16171b'));
+      dot.setAttribute('stroke-width', focused ? '2' : '1.4');
+      const title = document.createElementNS(svgNS, 'title');
+      title.textContent = `${state.brand} ${codeOf(c)} · ${hex}`;
+      g.append(dot, title);
+      g.addEventListener('click', () => onSelectSwatch(hex));
+      svg.appendChild(g);
+    }
+    mapBox.appendChild(svg);
+    body.appendChild(mapBox);
+  } else {
+    renderStudio3D(body, hexes, pairs, flagged, onSelectSwatch);
+  }
+
+  // 底部属性栏：当前色 + 相近 / 明暗 / 互补（统一增删）
+  const focusHex = state.studioFocusHex || hexes[0];
+  if (!focusHex || !HEX_MAP.has(focusHex)) {
+    inspector.classList.add('hidden');
+    return;
+  }
+  state.studioFocusHex = focusHex;
+  const focusColor = HEX_MAP.get(focusHex);
+  const focusCode = codeOf(focusColor);
+  const focusTray = trayLookup.get(focusHex);
+  const simSiblings = pairs
+    .filter(p => p.a === focusHex || p.b === focusHex)
+    .map(p => (p.a === focusHex ? p.b : p.a));
+
+  inspector.classList.remove('hidden');
+  inspector.innerHTML = '';
+
+  const head = el('div', 'studio-ins-head');
+  const sw = el('div', 'studio-ins-swatch');
+  sw.style.background = focusHex;
+  const [fh, fs, fl] = hexToHsl(focusHex);
+  const fv = fl + fs * Math.min(fl, 1 - fl);
+  const fsv = fv === 0 ? 0 : 2 * (1 - fl / fv);
+  const hueDeg = Math.round(fh) % 360;
+  const hslText = `HSL ${hueDeg}° ${Math.round(fs * 100)}% ${Math.round(fl * 100)}%`;
+  const hsvText = `HSV ${hueDeg}° ${Math.round(fsv * 100)}% ${Math.round(fv * 100)}%`;
+
+  const info = el('div', 'studio-ins-info');
+  const mainLine = el('div', 'studio-ins-main');
+  mainLine.append(el('span', 'studio-ins-code', esc(focusCode)));
+  if (focusTray) mainLine.append(el('span', 'studio-ins-tray', esc(focusTray.tray.name)));
+  mainLine.append(el('span', 'studio-ins-sub', esc(focusHex)));
+  info.append(mainLine, el('div', 'studio-ins-models', esc(`${hslText} · ${hsvText}`)));
+  const actions = el('div', 'studio-ins-actions');
+  const copyBtn = el('button', 'studio-mini-btn', '复制');
+  copyBtn.type = 'button';
+  copyBtn.title = `复制 ${focusHex}`;
+  copyBtn.addEventListener('click', () => copyHexForDraw(focusHex));
+  actions.appendChild(copyBtn);
+
+  const rmBtn = el('button', 'studio-mini-btn danger', '移出');
+  rmBtn.type = 'button';
+  rmBtn.addEventListener('click', () => {
+    updatePalette([focusHex], false);
+    state.studioFocusHex = null;
+    updateCount();
+    renderLibrary();
+  });
+  actions.appendChild(rmBtn);
+  head.append(sw, info, actions);
+  inspector.appendChild(head);
+
+  const scope = currentScopeHexes();
+  const alts = findKitAlternatives(focusHex, scope, state.palette, 5);
+  const rowsWrap = el('div', 'studio-alt-rows');
+
+  const simSet = new Set(simSiblings);
+  const focusLab = labOf(focusHex);
+  const similarMap = new Map();
+  for (const item of alts.nearest) {
+    similarMap.set(item.hex, item);
+  }
+  for (const h of simSiblings) {
+    if (!similarMap.has(h) && HEX_MAP.has(h)) {
+      const de = deltaE76(focusLab, labOf(h));
+      similarMap.set(h, { hex: h, deltaE: Math.round(de * 10) / 10 });
+    }
+  }
+  const similarItems = [...similarMap.values()].sort((a, b) => a.deltaE - b.deltaE);
+
+  const addAltLine = (label, items) => {
+    if (!items.length) return;
+    const line = el('div', 'studio-alt-line');
+    line.appendChild(el('span', 'studio-alt-tag', esc(label)));
+    const row = el('div', 'studio-alt-row');
+    for (const item of items) {
+      const c = HEX_MAP.get(item.hex);
+      const code = codeOf(c);
+      const isSel = state.palette.has(item.hex);
+      const isSimFlag = simSet.has(item.hex);
+      const chip = el('button', 'studio-alt-chip' + (isSel ? ' is-selected' : ''));
+      chip.type = 'button';
+      chip.title = `${isSel ? '从色板移出' : '加入色板'} ${code}（${item.hex}${isSimFlag ? ' · 相近色' : ''}）`;
+      chip.innerHTML = `<span class="studio-alt-dot" style="background:${item.hex}"></span>${esc(code)}` +
+        (isSimFlag ? '<span class="studio-alt-sim-dot" aria-hidden="true"></span>' : '');
+      chip.addEventListener('click', () => {
+        const adding = !state.palette.has(item.hex);
+        updatePalette([item.hex], adding);
+        updateCount();
+        renderLibrary();
+      });
+      row.appendChild(chip);
+    }
+    line.appendChild(row);
+    rowsWrap.appendChild(line);
+  };
+
+  addAltLine('相近', similarItems);
+  const shades = [
+    ...alts.darker.slice(0, 2).reverse(),
+    ...alts.lighter.slice(0, 2),
+  ];
+  addAltLine('明暗', shades);
+  addAltLine('互补', alts.complementary.slice(0, 4));
+
+  if (rowsWrap.children.length) inspector.appendChild(rowsWrap);
+}
+
+function renderStudio3D(container, hexes, pairs, flagged, onSelectSwatch) {
+  const box = el('div', 'studio-3d-box');
+  const canvas = document.createElement('canvas');
+  canvas.className = 'studio-3d-canvas';
+  const bar = el('div', 'studio-3d-bar');
+  const hint = el('div', 'studio-3d-hint', '拖拽旋转 · 点击选色');
+  box.append(canvas, bar, hint);
+  container.appendChild(box);
+
+  const presets = [
+    { label: '斜视', yaw: -0.62, pitch: 0.42 },
+    { label: '俯视', yaw: 0, pitch: 1.54 },
+    { label: '平视', yaw: -0.62, pitch: 0.02 },
+  ];
+
+  // 标准 HSL 双圆锥坐标：H 为方位角，L 为纵轴（-1 黑 → 0 赤道 → +1 白），半径 r = S * (1 - |2L - 1|)
+  const nodes = hexes.map(hex => {
+    const [h, s, l] = hexToHsl(hex);
+    const ang = (h * Math.PI) / 180;
+    const radius = s * (1 - Math.abs(2 * l - 1));
+    const c = HEX_MAP.get(hex);
+    return {
+      hex,
+      code: codeOf(c),
+      x: radius * Math.cos(ang),
+      y: 2 * l - 1,
+      z: radius * Math.sin(ang),
+      flagged: flagged.has(hex),
+      focused: state.studioFocusHex === hex,
+    };
+  });
+
+  // 标准 HSL 赤道色相环（L=50%, S=100%，72 段）
+  const ringSteps = 72;
+  const ringPts = [];
+  for (let i = 0; i <= ringSteps; i++) {
+    const deg = (i / ringSteps) * 360;
+    const th = (deg * Math.PI) / 180;
+    ringPts.push({
+      x: Math.cos(th),
+      z: Math.sin(th),
+      color: `hsl(${deg}, 100%, 50%)`,
+    });
+  }
+
+  // 标准 6 原色/间色方位角（0° 红 / 60° 黄 / 120° 绿 / 180° 青 / 240° 蓝 / 300° 紫）
+  const refHues = [
+    { label: '红', deg: 0, color: 'hsl(0, 90%, 60%)' },
+    { label: '黄', deg: 60, color: 'hsl(60, 90%, 55%)' },
+    { label: '绿', deg: 120, color: 'hsl(120, 75%, 55%)' },
+    { label: '青', deg: 180, color: 'hsl(180, 80%, 55%)' },
+    { label: '蓝', deg: 240, color: 'hsl(225, 95%, 68%)' },
+    { label: '紫', deg: 300, color: 'hsl(300, 80%, 65%)' },
+  ].map(r => ({ ...r, ang: (r.deg * Math.PI) / 180 }));
+
+  let projected = [];
+  let hoveredHex = null;
+
+  const projectPoint = (x, y, z, cx, cy, scale) => {
+    const cyaw = Math.cos(state.studio3dYaw), syaw = Math.sin(state.studio3dYaw);
+    const cpitch = Math.cos(state.studio3dPitch), spitch = Math.sin(state.studio3dPitch);
+    const x1 = x * cyaw - z * syaw;
+    const z1 = x * syaw + z * cyaw;
+    const y2 = y * cpitch - z1 * spitch;
+    const z2 = y * spitch + z1 * cpitch;
+    return {
+      sx: cx + x1 * scale,
+      sy: cy - y2 * scale,
+      depth: z2,
+    };
+  };
+
+  const draw = () => {
+    const w = box.clientWidth || 340;
+    const h = 270;
+    const dpr = window.devicePixelRatio || 1;
+    if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+      canvas.width = Math.round(w * dpr);
+      canvas.height = Math.round(h * dpr);
+    }
+    const ctx = canvas.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+
+    const cx = w / 2;
+    const cy = h / 2 + 4;
+    const scale = Math.min(w, h) * 0.36;
+
+    // 1. 轻参考线框：双锥经线 + 轻度高饱和赤道色相环 + 垂直明度（黑→白）渐变轴
+    const pTop = projectPoint(0, 1.0, 0, cx, cy, scale);
+    const pBot = projectPoint(0, -1.0, 0, cx, cy, scale);
+
+    ctx.strokeStyle = 'rgba(255,255,255,0.055)';
+    ctx.lineWidth = 1;
+    for (let k = 0; k < 6; k++) {
+      const th = (k / 6) * Math.PI * 2;
+      const pe = projectPoint(Math.cos(th) * 1.0, 0, Math.sin(th) * 1.0, cx, cy, scale);
+      ctx.beginPath();
+      ctx.moveTo(pTop.sx, pTop.sy);
+      ctx.lineTo(pe.sx, pe.sy);
+      ctx.lineTo(pBot.sx, pBot.sy);
+      ctx.stroke();
+    }
+
+    // 轻度高饱和赤道色相环（按真实 LAB 角度逐段着轻色）
+    const projRing = ringPts.map(pt => ({ ...pt, ...projectPoint(pt.x, 0, pt.z, cx, cy, scale) }));
+    ctx.lineWidth = 2.2;
+    ctx.lineCap = 'round';
+    ctx.globalAlpha = 0.42;
+    for (let i = 0; i < ringSteps; i++) {
+      const p0 = projRing[i], p1 = projRing[i + 1];
+      ctx.strokeStyle = p0.color;
+      ctx.beginPath();
+      ctx.moveTo(p0.sx, p0.sy);
+      ctx.lineTo(p1.sx, p1.sy);
+      ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+
+    // 垂直感知明度轴（底部纯黑 → 中间中性灰 → 顶部纯白）
+    const axisDist = Math.hypot(pTop.sx - pBot.sx, pTop.sy - pBot.sy);
+    if (axisDist > 2) {
+      // 极轻底层外衬，确保深色背景下黑端也能看出轴线位置
+      ctx.strokeStyle = 'rgba(255,255,255,0.10)';
+      ctx.lineWidth = 4;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(pBot.sx, pBot.sy);
+      ctx.lineTo(pTop.sx, pTop.sy);
+      ctx.stroke();
+
+      const grad = ctx.createLinearGradient(pBot.sx, pBot.sy, pTop.sx, pTop.sy);
+      grad.addColorStop(0, '#0a0a0c');
+      grad.addColorStop(0.5, '#7e8088');
+      grad.addColorStop(1, '#f5f5f7');
+      ctx.strokeStyle = grad;
+      ctx.lineWidth = 2.4;
+      ctx.beginPath();
+      ctx.moveTo(pBot.sx, pBot.sy);
+      ctx.lineTo(pTop.sx, pTop.sy);
+      ctx.stroke();
+    }
+
+    // 顶部白点 / 底部黑点极标
+    ctx.beginPath();
+    ctx.arc(pTop.sx, pTop.sy, 3.2, 0, Math.PI * 2);
+    ctx.fillStyle = '#f5f5f7';
+    ctx.fill();
+
+    ctx.beginPath();
+    ctx.arc(pBot.sx, pBot.sy, 3.2, 0, Math.PI * 2);
+    ctx.fillStyle = '#09090b';
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(255,255,255,0.35)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    ctx.font = '10px -apple-system, "PingFang SC", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = 'rgba(245,245,247,0.68)';
+    ctx.fillText('亮 · 白', pTop.sx, pTop.sy - 11);
+    ctx.fillStyle = 'rgba(180,178,186,0.55)';
+    ctx.fillText('暗 · 黑', pBot.sx, pBot.sy + 11);
+
+    // 赤道色相参考字标
+    for (const ref of refHues) {
+      const p = projectPoint(Math.cos(ref.ang) * 1.12, 0, Math.sin(ref.ang) * 1.12, cx, cy, scale);
+      ctx.fillStyle = ref.color;
+      ctx.globalAlpha = 0.65;
+      ctx.fillText(ref.label, p.sx, p.sy);
+      ctx.globalAlpha = 1;
+    }
+
+    // 2. 投影所有色点
+    projected = nodes.map(n => {
+      const p = projectPoint(n.x, n.y, n.z, cx, cy, scale);
+      const baseR = n.focused ? 8.5 : (hoveredHex === n.hex ? 8 : 6.6);
+      return { ...n, sx: p.sx, sy: p.sy, depth: p.depth, r: baseR * (0.9 + 0.12 * p.depth) };
+    });
+    const projByHex = new Map(projected.map(p => [p.hex, p]));
+
+    // 3. 近色虚线连线
+    ctx.strokeStyle = 'rgba(232, 163, 61, 0.75)';
+    ctx.lineWidth = 1.3;
+    ctx.setLineDash([3, 2]);
+    for (const pair of pairs) {
+      const pa = projByHex.get(pair.a);
+      const pb = projByHex.get(pair.b);
+      if (!pa || !pb) continue;
+      ctx.beginPath();
+      ctx.moveTo(pa.sx, pa.sy);
+      ctx.lineTo(pb.sx, pb.sy);
+      ctx.stroke();
+    }
+    ctx.setLineDash([]);
+
+    // 4. 按深度从远到近绘制色球（近处自然遮挡远处）
+    projected.sort((a, b) => a.depth - b.depth);
+    for (const p of projected) {
+      ctx.beginPath();
+      ctx.arc(p.sx, p.sy, p.r, 0, Math.PI * 2);
+      ctx.fillStyle = p.hex;
+      ctx.fill();
+
+      // 轻微立体高光
+      ctx.beginPath();
+      ctx.arc(p.sx - p.r * 0.28, p.sy - p.r * 0.28, p.r * 0.28, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(255,255,255,0.22)';
+      ctx.fill();
+
+      // 描边：聚焦白圈 > 近色琥珀圈 > 常规深灰描边
+      ctx.beginPath();
+      ctx.arc(p.sx, p.sy, p.r, 0, Math.PI * 2);
+      if (p.focused) {
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 2;
+      } else if (p.flagged) {
+        ctx.strokeStyle = '#e8a33d';
+        ctx.lineWidth = 1.5;
+      } else {
+        ctx.strokeStyle = 'rgba(22,23,27,0.85)';
+        ctx.lineWidth = 1.1;
+      }
+      ctx.stroke();
+    }
+
+    // 聚焦色或悬停色轻字标
+    const labelTarget = projByHex.get(hoveredHex) || projByHex.get(state.studioFocusHex);
+    if (labelTarget) {
+      ctx.font = '600 11px ui-monospace, "SF Mono", Menlo, monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'bottom';
+      ctx.fillStyle = 'rgba(22,23,27,0.82)';
+      const tw = ctx.measureText(labelTarget.code).width + 8;
+      ctx.fillRect(labelTarget.sx - tw / 2, labelTarget.sy - labelTarget.r - 17, tw, 14);
+      ctx.fillStyle = '#e8e6e1';
+      ctx.fillText(labelTarget.code, labelTarget.sx, labelTarget.sy - labelTarget.r - 4);
+    }
+  };
+
+  const hitTest = (clientX, clientY) => {
+    const rect = canvas.getBoundingClientRect();
+    const mx = clientX - rect.left;
+    const my = clientY - rect.top;
+    // 从前到后（depth 大的优先）命中测试
+    for (let i = projected.length - 1; i >= 0; i--) {
+      const p = projected[i];
+      const dx = mx - p.sx, dy = my - p.sy;
+      if (dx * dx + dy * dy <= (p.r + 3) * (p.r + 3)) return p;
+    }
+    return null;
+  };
+
+  for (const pr of presets) {
+    const btn = el('button', 'studio-3d-preset', pr.label);
+    btn.type = 'button';
+    btn.addEventListener('click', () => {
+      state.studio3dYaw = pr.yaw;
+      state.studio3dPitch = pr.pitch;
+      draw();
+    });
+    bar.appendChild(btn);
+  }
+
+  let dragging = false;
+  let moved = false;
+  let lastX = 0, lastY = 0;
+
+  canvas.addEventListener('pointerdown', e => {
+    dragging = true;
+    moved = false;
+    lastX = e.clientX;
+    lastY = e.clientY;
+    canvas.setPointerCapture(e.pointerId);
+    canvas.classList.add('is-dragging');
+  });
+
+  canvas.addEventListener('pointermove', e => {
+    if (dragging) {
+      const dx = e.clientX - lastX;
+      const dy = e.clientY - lastY;
+      if (Math.abs(dx) + Math.abs(dy) > 2) moved = true;
+      lastX = e.clientX;
+      lastY = e.clientY;
+      state.studio3dYaw += dx * 0.011;
+      state.studio3dPitch = Math.max(-1.54, Math.min(1.54, state.studio3dPitch + dy * 0.011));
+      draw();
+      return;
+    }
+    const hit = hitTest(e.clientX, e.clientY);
+    const nextHover = hit ? hit.hex : null;
+    if (nextHover !== hoveredHex) {
+      hoveredHex = nextHover;
+      canvas.classList.toggle('is-hovering', !!hit);
+      hint.textContent = hit ? `${state.brand} ${hit.code} · ${hit.hex}` : '拖拽旋转 · 点击选色';
+      draw();
+    }
+  });
+
+  const endDrag = e => {
+    if (!dragging) return;
+    dragging = false;
+    canvas.classList.remove('is-dragging');
+    if (canvas.hasPointerCapture(e.pointerId)) canvas.releasePointerCapture(e.pointerId);
+    if (!moved) {
+      const hit = hitTest(e.clientX, e.clientY);
+      if (hit) onSelectSwatch(hit.hex);
+    }
+  };
+  canvas.addEventListener('pointerup', endDrag);
+  canvas.addEventListener('pointercancel', endDrag);
+
+  requestAnimationFrame(draw);
+}
+
 function bind() {
   // 品牌选择（下拉，低频设置）
   const sel = $('#brand-sel');
@@ -787,6 +1406,24 @@ function bind() {
     $('#only-sel').setAttribute('aria-pressed', String(state.onlySel));
     renderLibrary();
   });
+  // 调色板辅助侧栏开关
+  const toggleStudio = (open) => {
+    state.studioOpen = typeof open === 'boolean' ? open : !state.studioOpen;
+    $('#studio-drawer').classList.toggle('hidden', !state.studioOpen);
+    $('#open-studio').classList.toggle('on', state.studioOpen);
+    $('#open-studio').setAttribute('aria-pressed', String(state.studioOpen));
+    if (state.studioOpen) renderStudio();
+  };
+  $('#open-studio').addEventListener('click', () => toggleStudio());
+  $('#studio-close').addEventListener('click', () => toggleStudio(false));
+  for (const btn of (document.querySelectorAll?.('.studio-mode-btn') || [])) {
+    btn.addEventListener('click', () => {
+      const next = btn.dataset.studioView;
+      if (!next || next === state.studioView) return;
+      state.studioView = next;
+      renderStudio();
+    });
+  }
   // 搜索：图标原地展开为输入框，失焦/Esc 收起还原
   const searchBox = $('#search');
   const searchWrap = $('#search-wrap');
